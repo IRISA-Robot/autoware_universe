@@ -1,0 +1,40 @@
+/**:
+  ros__parameters:
+    # All heights are measured from the LIVE local ground (not from the pointcloud map), in
+    # target_frame. Tuned on the fallen-person bags of 2026-12-02 (test_fallen1.zip): a person
+    # lying on the ground tops out at 0.2-0.37 m above it.
+    target_frame: "base_link"
+
+    # Region processed around the robot. Generous on purpose: obstacle_stop does the precise
+    # footprint check along the (possibly curved / reversing) trajectory.
+    crop_box:
+      x_min: -8.0
+      x_max: 8.0
+      y_min: -4.0
+      y_max: 4.0
+      z_min: -2.0
+      z_max: 3.0
+
+    ground:
+      cell_size: 0.5          # [m]
+      percentile: 0.05        # low percentile of all z in a cell = ground of that cell
+      min_points_per_cell: 3
+      search_cells: 1         # neighbourhood (2*n+1)^2 cells used when a cell is covered by a body
+      max_step: 0.1           # [m] a cell this much above the mean of two opposite neighbours is "covered" (ramps stay ground): use the minimum
+      fallback_z: 0.0         # [m] ground used when no cell nearby has points (base_link z=0 is under the wheels)
+
+    height:
+      candidate_min: 0.03     # [m] ignored below this
+      min: 0.12               # [m] cluster top and output points must be above this: speed bumps and ground noise stay below
+      tall: 1.0               # [m] points above this mark a tall structure (pole, wall, standing person)
+      max: 2.5                # [m] ignored above this (overhangs, ceiling)
+      max_cluster_top: 1.0    # [m] clusters reaching higher belong to the object pipeline
+
+    column_radius: 0.1        # [m] low points within this xy radius of a tall point are dropped (pole/wall bottoms)
+
+    cluster:
+      tolerance: 0.3          # [m] xy distance
+      min_points: 5
+
+    max_sync_interval: 0.05   # [s] obstacle cloud and ground-source cloud come from the same scan
+    watchdog_timeout: 1.0     # [s] warn when nothing has been published for this long

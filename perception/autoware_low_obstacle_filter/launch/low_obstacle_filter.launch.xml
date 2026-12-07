@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<launch>
+  <arg name="input/obstacle_pointcloud" default="/perception/obstacle_segmentation/pointcloud"/>
+  <arg name="input/ground_source_pointcloud" default="/perception/obstacle_segmentation/range_cropped/pointcloud"/>
+  <arg name="output/pointcloud" default="/perception/obstacle_segmentation/low_obstacle/pointcloud"/>
+  <arg name="param_path" default="$(find-pkg-share autoware_low_obstacle_filter)/config/low_obstacle_filter.param.yaml"/>
+
+  <node pkg="autoware_low_obstacle_filter" exec="low_obstacle_filter_node" name="low_obstacle_filter" namespace="/perception/obstacle_segmentation" output="screen">
+    <remap from="~/input/obstacle_pointcloud" to="$(var input/obstacle_pointcloud)"/>
+    <remap from="~/input/ground_source_pointcloud" to="$(var input/ground_source_pointcloud)"/>
+    <remap from="~/output/pointcloud" to="$(var output/pointcloud)"/>
+    <param from="$(var param_path)"/>
+  </node>
+</launch>
