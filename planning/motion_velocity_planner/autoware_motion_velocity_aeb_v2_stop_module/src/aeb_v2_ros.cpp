@@ -207,6 +207,8 @@ autoware::low_obstacle_filter::Params load_ground_params(rclcpp::Node & node, co
   g.ground_min_points_per_cell = static_cast<int>(
     get_or_declare_parameter<int64_t>(node, ns + ".ground.min_points_per_cell"));
   g.ground_max_step = get_or_declare_parameter<double>(node, ns + ".ground.max_step");
+  g.ground_slope_correction =
+    get_or_declare_parameter<double>(node, ns + ".ground.slope_correction");
   g.ground_fallback_z = 0.0;
   return g;
 }

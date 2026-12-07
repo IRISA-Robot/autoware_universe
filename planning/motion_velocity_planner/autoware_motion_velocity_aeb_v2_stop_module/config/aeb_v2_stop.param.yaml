@@ -43,6 +43,7 @@
         percentile: 0.05
         min_points_per_cell: 3
         max_step: 0.1            # [m] cell above the mean of two opposite neighbours by more = covered by a body (ramps stay ground)
+        slope_correction: 0.8    # raise a sloped cell by this * cell_size/2 * slope (its low percentile lies downhill); 0 = off
       decision:
         on_frames: 2             # frames with a hit ...
         window_frames: 3         # ... among the last window_frames pointcloud frames

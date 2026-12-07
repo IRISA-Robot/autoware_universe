@@ -29,7 +29,8 @@ namespace autoware::low_obstacle_filter
 //   1. local ground: low percentile of all points (ground included) per grid cell; a cell
 //      standing more than ground_max_step above the mean of two opposite neighbours (a body
 //      covering it; a ramp, crest or dip keeps that mean near its own value) takes the
-//      neighbourhood minimum instead;
+//      neighbourhood minimum instead; other cells are raised by the slope bias of the
+//      percentile (ground_slope_correction);
 //   2. height of every non-ground point above that local ground;
 //   3. points standing under a tall live structure (pole, wall, rack, a standing person's
 //      torso) are dropped: tall things are already handled by the object pipeline, and their
@@ -66,6 +67,8 @@ struct Params
   double ground_max_step{0.1};             // own cell higher than the lowest mean of two opposite
                                            // neighbours by more than this is taken as covered
                                            // (body) [m]
+  double ground_slope_correction{0.8};     // a sloped cell is raised by this * cell_size / 2 *
+                                           // slope (its low percentile lies downhill) [-]
 
   // height classes (above the local ground) [m]
   double candidate_min_height{0.03};       // points below this are ignored entirely

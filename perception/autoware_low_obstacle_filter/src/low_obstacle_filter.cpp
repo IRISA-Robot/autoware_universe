@@ -183,7 +183,27 @@ void LowObstacleFilter::build_ground_grid(const std::vector<Point3> & ground_sou
           }
         }
         if (std::isnan(ref)) ref = best;
-        if (own - ref <= static_cast<float>(params_.ground_max_step)) best = own;
+        if (own - ref <= static_cast<float>(params_.ground_max_step)) {
+          // The low percentile of a sloped cell sits near its downhill edge, below the surface
+          // at the cell centre by ~ cell_size / 2 * slope (6-7 cm at 15 deg). Points on the
+          // slope then stand above min_height and chain to anything tall beside the path.
+          // Raise the cell by that much; the slope comes from the opposite neighbours, whose
+          // equal bias cancels in the difference.
+          const auto slope = [&](int ax, int ay) {
+            const int x0 = cx - ax * r;
+            const int y0 = cy - ay * r;
+            const int x1 = cx + ax * r;
+            const int y1 = cy + ay * r;
+            if (r <= 0 || x0 < 0 || y0 < 0 || x1 >= gnx_ || y1 >= gny_) return 0.0F;
+            const float g0 = cell_ground_[y0 * gnx_ + x0];
+            const float g1 = cell_ground_[y1 * gnx_ + x1];
+            if (std::isnan(g0) || std::isnan(g1)) return 0.0F;
+            return std::fabs(g1 - g0) / static_cast<float>(2 * r * params_.ground_cell_size);
+          };
+          const float half = 0.5F * static_cast<float>(params_.ground_cell_size);
+          best = own + static_cast<float>(params_.ground_slope_correction) * half *
+                         (slope(1, 0) + slope(0, 1));
+        }
       }
       local_ground_[cy * gnx_ + cx] = best;
     }

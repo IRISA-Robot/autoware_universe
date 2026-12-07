@@ -21,6 +21,7 @@
       min_points_per_cell: 3
       search_cells: 1         # neighbourhood (2*n+1)^2 cells used when a cell is covered by a body
       max_step: 0.1           # [m] a cell this much above the mean of two opposite neighbours is "covered" (ramps stay ground): use the minimum
+      slope_correction: 0.8   # raise a sloped cell by this * cell_size/2 * slope: its low percentile lies downhill (0 = off)
       fallback_z: 0.0         # [m] ground used when no cell nearby has points (base_link z=0 is under the wheels)
 
     height:

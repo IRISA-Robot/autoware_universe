@@ -250,6 +250,52 @@ TEST(LowObstacleFilter, LyingPersonOnRampIsKept)
   EXPECT_GT(count_in(out, 2.0F, 2.45F, -0.85F, 0.85F), 50U);
 }
 
+// The low percentile of a sloped cell lies near its downhill edge. Without correcting that,
+// most points of a 15 deg ramp stand 5-8 cm above the estimated ground, above AEB v2's
+// min_height, and chain everything tall beside the path (a wall) into one tall cluster.
+TEST(LowObstacleFilter, SlopedGroundHasNoPercentileBias)
+{
+  for (const float deg : {10.0F, 15.0F}) {
+    const auto h = [deg](float x, float) { return -0.3F + ramp(x, -8.0F, deg); };
+    std::vector<Point3> pts;
+    add_terrain(pts, h, 0.04F);
+    Params p;
+    LowObstacleFilter f(p);
+    f.update_ground(pts);
+    std::size_t above = 0;
+    std::size_t n = 0;
+    for (const auto & q : pts) {
+      if (q.x < 1.0F || q.x > 4.0F || std::fabs(q.y) > 0.5F) continue;
+      ++n;
+      if (q.z - f.ground_height(q.x, q.y) > 0.05F) ++above;
+    }
+    ASSERT_GT(n, 100U);
+    EXPECT_LT(static_cast<double>(above) / n, 0.02) << deg << " deg";
+
+    // without the correction (the old behaviour) most of the ramp is above 5 cm
+    p.ground_slope_correction = 0.0;
+    LowObstacleFilter raw(p);
+    raw.update_ground(pts);
+    above = 0;
+    for (const auto & q : pts) {
+      if (q.x < 1.0F || q.x > 4.0F || std::fabs(q.y) > 0.5F) continue;
+      if (q.z - raw.ground_height(q.x, q.y) > 0.05F) ++above;
+    }
+    if (deg > 12.0F) {
+      EXPECT_GT(static_cast<double>(above) / n, 0.5);
+    }
+  }
+}
+
+TEST(LowObstacleFilter, SlopeCorrectionLeavesFlatGroundAlone)
+{
+  std::vector<Point3> pts;
+  add_terrain(pts, [](float, float) { return -0.3F; });
+  LowObstacleFilter f(Params{});
+  f.update_ground(pts);
+  EXPECT_NEAR(f.ground_height(2.2F, 0.1F), -0.3F, 1e-3F);
+}
+
 TEST(LowObstacleFilter, TooFewPointsIsNoise)
 {
   std::vector<Point3> ground;

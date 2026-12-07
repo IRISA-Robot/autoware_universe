@@ -45,6 +45,7 @@ LowObstacleFilterNode::LowObstacleFilterNode(const rclcpp::NodeOptions & options
   params_.ground_search_cells = declare_parameter<int>("ground.search_cells");
   params_.ground_fallback_z = declare_parameter<double>("ground.fallback_z");
   params_.ground_max_step = declare_parameter<double>("ground.max_step");
+  params_.ground_slope_correction = declare_parameter<double>("ground.slope_correction");
   params_.candidate_min_height = declare_parameter<double>("height.candidate_min");
   params_.min_height = declare_parameter<double>("height.min");
   params_.tall_height = declare_parameter<double>("height.tall");
@@ -196,6 +197,7 @@ rcl_interfaces::msg::SetParametersResult LowObstacleFilterNode::on_set_param(
     else if (n == "cluster.min_points") p.min_cluster_points = static_cast<int>(prm.as_int());
     else if (n == "ground.percentile") p.ground_percentile = prm.as_double();
     else if (n == "ground.max_step") p.ground_max_step = prm.as_double();
+    else if (n == "ground.slope_correction") p.ground_slope_correction = prm.as_double();
   }
   params_ = p;
   filter_.set_params(params_);
