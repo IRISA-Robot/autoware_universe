@@ -431,6 +431,7 @@
     # the definition of this module's case.
     pathological_factor_topics:
       - "obstacle_stop"
+      - "aeb_v2_stop"
       - "dynamic_obstacle_stop"
       - "run_out"
       - "road_user_stop"

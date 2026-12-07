@@ -1,6 +1,24 @@
 <launch>
   <arg name="input_objects_topic_name"/>
   <arg name="input_pointcloud_topic_name"/>
+  <!-- if true, motion_velocity_planner reads the low obstacle cloud instead of input_pointcloud_topic_name and obstacle_stop
+       checks pointcloud obstacles inside the footprint (obstacle_stop is the only launched module that uses the cloud).
+       Other planners (behavior, surround_obstacle_checker) keep input_pointcloud_topic_name. -->
+  <arg name="use_low_obstacle_stop" default="false"/>
+  <arg name="low_obstacle_pointcloud_topic_name" default="/perception/obstacle_segmentation/low_obstacle/pointcloud"/>
+  <let name="motion_velocity_planner_pointcloud_topic_name" value="$(var input_pointcloud_topic_name)" unless="$(var use_low_obstacle_stop)"/>
+  <let name="motion_velocity_planner_pointcloud_topic_name" value="$(var low_obstacle_pointcloud_topic_name)" if="$(var use_low_obstacle_stop)"/>
+  <!-- extra obstacle_stop params when enabled (check_inside.pointcloud: true); when disabled the obstacle_stop file is simply loaded again -->
+  <arg name="motion_velocity_planner_obstacle_stop_low_obstacle_param_path" default="$(var motion_velocity_planner_obstacle_stop_module_param_path)"/>
+  <let name="motion_velocity_planner_low_obstacle_stop_param_path" value="$(var motion_velocity_planner_obstacle_stop_module_param_path)" unless="$(var use_low_obstacle_stop)"/>
+  <let name="motion_velocity_planner_low_obstacle_stop_param_path" value="$(var motion_velocity_planner_obstacle_stop_low_obstacle_param_path)" if="$(var use_low_obstacle_stop)"/>
+  <!-- AEB v2: short range pointcloud stop on the MPC predicted / planning / (on fault) odometry paths.
+       A normal stop point + virtual wall "AEB v2 stop" + planning factor aeb_v2_stop (handled by stuck recovery). -->
+  <arg name="use_aeb_v2_stop" default="false"/>
+  <arg name="motion_velocity_planner_aeb_v2_stop_param_path" default="$(find-pkg-share autoware_motion_velocity_aeb_v2_stop_module)/config/aeb_v2_stop.param.yaml"/>
+  <!-- when disabled the obstacle_stop file is simply loaded again (a composable node param cannot take if=) -->
+  <let name="motion_velocity_planner_aeb_v2_stop_param_path_effective" value="$(var motion_velocity_planner_obstacle_stop_module_param_path)" unless="$(var use_aeb_v2_stop)"/>
+  <let name="motion_velocity_planner_aeb_v2_stop_param_path_effective" value="$(var motion_velocity_planner_aeb_v2_stop_param_path)" if="$(var use_aeb_v2_stop)"/>
   <arg name="interface_input_topic" default="/planning/scenario_planning/lane_driving/behavior_planning/path"/>
   <arg name="interface_output_topic" default="/planning/scenario_planning/lane_driving/trajectory"/>
 
@@ -61,6 +79,12 @@
     name="motion_velocity_planner_launch_modules"
     value="$(eval &quot;'$(var motion_velocity_planner_launch_modules)' + 'autoware::motion_velocity_planner::RoadUserStopModule, '&quot;)"
     if="$(var launch_road_user_stop_module)"
+  />
+
+  <let
+    name="motion_velocity_planner_launch_modules"
+    value="$(eval &quot;'$(var motion_velocity_planner_launch_modules)' + 'autoware::motion_velocity_planner::AebV2StopModule, '&quot;)"
+    if="$(var use_aeb_v2_stop)"
   />
 
   <let name="motion_velocity_planner_launch_modules" value="$(eval &quot;'$(var motion_velocity_planner_launch_modules)' + '$(var launch_module_list_end)'&quot;)"/>
@@ -176,7 +200,7 @@
         <remap from="~/input/vehicle_odometry" to="/localization/kinematic_state"/>
         <remap from="~/input/accel" to="/localization/acceleration"/>
         <remap from="~/input/dynamic_objects" to="$(var input_objects_topic_name)"/>
-        <remap from="~/input/no_ground_pointcloud" to="$(var input_pointcloud_topic_name)"/>
+        <remap from="~/input/no_ground_pointcloud" to="$(var motion_velocity_planner_pointcloud_topic_name)"/>
         <remap from="~/input/traffic_signals" to="/perception/traffic_light_recognition/traffic_signals"/>
         <remap from="~/input/virtual_traffic_light_states" to="/perception/virtual_traffic_light_states"/>
         <remap from="~/input/occupancy_grid" to="/perception/occupancy_grid_map/map"/>
@@ -203,6 +227,8 @@
         <param from="$(var motion_velocity_planner_boundary_departure_prevention_module_param_path)"/>
         <param from="$(var motion_velocity_planner_road_user_stop_module_param_path)"/>
         <!-- <param from="$(var motion_velocity_planner_template_param_path)"/> -->
+        <param from="$(var motion_velocity_planner_low_obstacle_stop_param_path)"/>
+        <param from="$(var motion_velocity_planner_aeb_v2_stop_param_path_effective)"/>
         <!-- composable node config -->
         <extra_arg name="use_intra_process_comms" value="false"/>
       </composable_node>
