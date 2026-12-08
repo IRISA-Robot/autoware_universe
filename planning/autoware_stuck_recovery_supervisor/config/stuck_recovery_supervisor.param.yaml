@@ -363,6 +363,28 @@
       max_weight: 5.0
       stop_penalty: 0.5
       tie_epsilon: 0.01
+      # [PLAN-HOLD 2026-12-08] tie_epsilon above used to be the whole switching rule: every plan
+      # no costlier than the one in hand was adopted -- on open ground, where every plan costs 0,
+      # that was every plan (11-15 per 15 s episode in the planning simulator, some with a cusp
+      # the previous one did not have).  Now, as in Nav2's "replan only if the path becomes
+      # invalid", the plan in hand is kept while it is good.  Replaced when:
+      #   - the escape goal changed, or the robot is > max_deviation_m off the segment;
+      #   - something is now on what is LEFT of it, anywhere, not only in the brake's window
+      #     (the old "newest wins" was what steered around obstacles beyond that window) --
+      #     then the cheaper plan wins as before, whatever its shape;
+      #   - it is max_age_sec old and the new plan is nearly the same one
+      #     (switch cost <= refresh_max_switch_cost), or force_refresh_age_sec old.
+      # switch cost = geometry_weight * mean gap over the new plan's first compare_length_m
+      #             + cusp_penalty * (cusps more or fewer, +1 if it starts the other way).
+      hold:
+        enable: true
+        max_age_sec: 8.0
+        force_refresh_age_sec: 20.0
+        max_deviation_m: 0.5
+        compare_length_m: 3.0
+        geometry_weight: 1.0
+        cusp_penalty: 1.0
+        refresh_max_switch_cost: 0.3
     # A freespace plan is only acted on if it arrived AFTER this episode's goal was
     # published, and within this long.  /planning/recovery/route has to be
     # transient_local (freespace subscribes latched), so a goal from a previous episode
@@ -480,6 +502,18 @@
     unbounded_legit_factor_topics:
       - "road_crossing"
       - "common_crossing"
+
+    # [CROSSING-FENCE 2026-12-08] Recovery / TRANSIT never carry the robot into a
+    # pre_road_crossing / pre_common_crossing lanelet ahead on the route (nor from a pre onto its
+    # crossing): the plan is cut before it, and once the robot stands there it is handed back to
+    # lane driving -- light, FSM gate, vehicle / area checks decide the rest.  Recovery ON a
+    # crossing (stuck on the zebra) is untouched.  After a hand-back no new recovery starts
+    # until lane driving has the robot on that crossing, or it is latch_release_dist_m away.
+    crossing_fence:
+      enable: true
+      lookahead_m: 80.0            # route length past ego searched for the fence
+      handback_dist_m: 1.0         # stopped within this of the cut plan's end: hand back
+      latch_release_dist_m: 40.0   # latch also ends this far from where it was set
 
     # road_crossing FSM states that mean "it is deliberately holding":
     # APPROACH_PRE(1), REROUTING_TO_ALT(3), ARMED_LIGHT(4), WAIT_GREEN(5),

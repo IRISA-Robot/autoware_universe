@@ -16,6 +16,8 @@
 #define AUTOWARE__STUCK_RECOVERY_SUPERVISOR__STUCK_RECOVERY_SUPERVISOR_NODE_HPP_
 
 #include "autoware/stuck_recovery_supervisor/corridor_checker.hpp"
+#include "autoware/stuck_recovery_supervisor/crossing_fence.hpp"
+#include "autoware/stuck_recovery_supervisor/plan_switch.hpp"
 #include "autoware/stuck_recovery_supervisor/mission_direction.hpp"
 #include "autoware/stuck_recovery_supervisor/turn_in_place_gate.hpp"
 
@@ -349,6 +351,9 @@ private:
     double optimizer_max_weight{5.0};
     double optimizer_stop_penalty{0.5};
     double optimizer_tie_epsilon{0.01};
+    // [PLAN-HOLD 2026-12-08] When a clear plan in hand may be replaced (plan_switch.hpp);
+    // tie_epsilon is copied in.
+    plan_switch::Params plan_hold{};
     // Internal AEB hysteresis: blocked this long before braking, clear this long before
     // releasing.  A stale costmap still brakes at once.
     double aeb_onset_sec{0.2};
@@ -390,6 +395,15 @@ private:
     // Legit factor topics whose STOP never runs out of map_stop_patience_sec: a module that
     // waits for traffic on purpose (road_crossing, common_crossing) may hold for minutes.
     std::vector<std::string> unbounded_legit_factor_topics{};
+
+    // [CROSSING-FENCE 2026-12-08] Recovery / TRANSIT never carry the robot into a
+    // pre_road_crossing / pre_common_crossing lanelet ahead (nor from a pre onto its
+    // crossing): the plan is cut before it, and the robot standing there is handed back to
+    // lane driving, whose crossing modules decide the rest.  See crossing_fence.hpp.
+    bool crossing_fence_enable{true};
+    double crossing_fence_lookahead_m{80.0};       // route length searched for a fence
+    double crossing_fence_handback_dist_m{1.0};    // stopped this close to the cut: hand back
+    double crossing_fence_latch_release_dist_m{40.0};  // or travelled this far: latch off
 
     // topics
     std::string topic_odometry;
@@ -487,9 +501,16 @@ private:
   /// The internal AEB's window over `traj`: from the pose nearest the robot to
   /// aeb_lookahead_m, counting only obstruction beyond what the robot already stands on.  Returns the weighted, arc-integrated obstruction.  When
   /// `first_blocked_out` is non-null it receives the first pose the brake would stop for.
+  /// `lookahead_m` < 0 means the brake's window (aeb_lookahead_m); the plan-hold check passes
+  /// the whole remaining plan.
   double plan_obstruction(
     const autoware_planning_msgs::msg::Trajectory & traj,
-    std::optional<std::pair<double, geometry_msgs::msg::Pose>> * first_blocked_out) const;
+    std::optional<std::pair<double, geometry_msgs::msg::Pose>> * first_blocked_out,
+    double lookahead_m = -1.0) const;
+  /// [PLAN-HOLD] What plan_switch::decide() needs about the plan in hand and `candidate`.
+  plan_switch::Situation plan_switch_situation(
+    const autoware_planning_msgs::msg::Trajectory & candidate, double cost_new,
+    double cost_now) const;
   /// {blocked, total} footprint samples (with margin) on cells at or above threshold, or
   /// off-grid.
   std::pair<size_t, size_t> footprint_blocked_count(
@@ -529,6 +550,20 @@ private:
   /// Id of a lanelet tagged `disable_recovery=true` that contains the robot, if any.  Such a
   /// lanelet is one the map author does not want recovery manoeuvring in at all.
   std::optional<lanelet::Id> recovery_disabled_lanelet() const;
+
+  // [CROSSING-FENCE 2026-12-08]
+  /// Base_link and both bumpers at `pose` (the points disable_recovery is judged on).
+  std::array<lanelet::BasicPoint2d, 3> footprint_points(const geometry_msgs::msg::Pose & pose) const;
+  /// Choose this episode's fence from the route ahead (on entering RECOVERY).
+  void arm_crossing_fence();
+  /// Id of the fence lanelet the footprint at `pose` touches, if any.
+  std::optional<lanelet::Id> fence_touched(const geometry_msgs::msg::Pose & pose) const;
+  /// Cut a RECOVERY / TRANSIT trajectory before its first point touching the fence.
+  void apply_crossing_fence(autoware_planning_msgs::msg::Trajectory & traj);
+  /// Robot stopped at the fence: hand back to lane driving and latch.  True if it did.
+  bool crossing_fence_handback();
+  /// Release the latch once lane driving has the robot on the crossing, or far past it.
+  void update_crossing_fence_latch();
 
   // Recovery helpers
   bool capture_reference_path();
@@ -679,6 +714,24 @@ private:
   rclcpp::Time transit_aligned_since_{0, 0, RCL_ROS_TIME};
   rclcpp::Time cooldown_until_{0, 0, RCL_ROS_TIME};
   bool is_stopped_{false};
+
+  // [CROSSING-FENCE 2026-12-08]
+  struct FenceLanelet
+  {
+    lanelet::Id id{lanelet::InvalId};
+    lanelet::BasicPolygon2d polygon{};
+  };
+  std::vector<FenceLanelet> fence_{};             // this episode's fence
+  std::vector<FenceLanelet> fence_zone_crossings_{};
+  std::optional<lanelet::Id> fence_hit_{};        // the last relayed plan was cut at it
+  std::optional<geometry_msgs::msg::Pose> fence_stop_pose_{};  // where the cut plan ends
+  struct FenceLatch
+  {
+    lanelet::Id fence_id{lanelet::InvalId};
+    std::vector<FenceLanelet> zone_crossings{};
+    geometry_msgs::msg::Pose pose{};
+  };
+  std::optional<FenceLatch> fence_latch_{};       // no new recovery while set
   bool commanded_but_still_{false};
   bool corridor_clear_{false};
 
@@ -866,6 +919,9 @@ private:
   std::vector<size_t> adopted_reversing_{};
   size_t seg_prev_{0};
   size_t seg_target_{0};
+  /// [PLAN-HOLD] When the plan in hand was adopted, and the goal publication it answers.
+  rclcpp::Time adopted_at_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time adopted_route_at_{0, 0, RCL_ROS_TIME};
   /// Stamp of the last freespace plan considered, so each one is looked at once.
   std::optional<builtin_interfaces::msg::Time> last_candidate_stamp_{};
   rclcpp::Time goal_reselected_at_{0, 0, RCL_ROS_TIME};

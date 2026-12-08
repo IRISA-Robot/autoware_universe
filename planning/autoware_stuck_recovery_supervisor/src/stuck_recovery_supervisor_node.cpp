@@ -27,6 +27,7 @@
 
 #include <boost/geometry/algorithms/disjoint.hpp>
 #include <lanelet2_core/LaneletMap.h>
+#include <lanelet2_core/geometry/Lanelet.h>
 #include <lanelet2_core/geometry/Polygon.h>
 
 #include <algorithm>
@@ -213,6 +214,18 @@ void StuckRecoverySupervisorNode::load_parameters()
   p.optimizer_max_weight = declare_parameter<double>("optimizer.max_weight", 5.0);
   p.optimizer_stop_penalty = declare_parameter<double>("optimizer.stop_penalty", 0.5);
   p.optimizer_tie_epsilon = declare_parameter<double>("optimizer.tie_epsilon", 0.01);
+  // [PLAN-HOLD 2026-12-08] see plan_switch.hpp
+  p.plan_hold.enable = declare_parameter<bool>("optimizer.hold.enable", true);
+  p.plan_hold.max_age_sec = declare_parameter<double>("optimizer.hold.max_age_sec", 8.0);
+  p.plan_hold.force_refresh_age_sec =
+    declare_parameter<double>("optimizer.hold.force_refresh_age_sec", 20.0);
+  p.plan_hold.max_deviation_m = declare_parameter<double>("optimizer.hold.max_deviation_m", 0.5);
+  p.plan_hold.compare_length_m = declare_parameter<double>("optimizer.hold.compare_length_m", 3.0);
+  p.plan_hold.geometry_weight = declare_parameter<double>("optimizer.hold.geometry_weight", 1.0);
+  p.plan_hold.cusp_penalty = declare_parameter<double>("optimizer.hold.cusp_penalty", 1.0);
+  p.plan_hold.refresh_max_switch_cost =
+    declare_parameter<double>("optimizer.hold.refresh_max_switch_cost", 0.3);
+  p.plan_hold.tie_epsilon = p.optimizer_tie_epsilon;
   p.aeb_onset_sec = declare_parameter<double>("aeb_onset_sec", 0.2);
   p.aeb_release_sec = declare_parameter<double>("aeb_release_sec", 0.5);
   p.goal_selection = declare_parameter<std::string>("goal_selection", "top_large_fit");
@@ -234,6 +247,12 @@ void StuckRecoverySupervisorNode::load_parameters()
     declare_parameter<std::vector<std::string>>("legit_factor_topics", std::vector<std::string>{});
   p.unbounded_legit_factor_topics = declare_parameter<std::vector<std::string>>(
     "unbounded_legit_factor_topics", std::vector<std::string>{"road_crossing", "common_crossing"});
+  p.crossing_fence_enable = declare_parameter<bool>("crossing_fence.enable", true);
+  p.crossing_fence_lookahead_m = declare_parameter<double>("crossing_fence.lookahead_m", 80.0);
+  p.crossing_fence_handback_dist_m =
+    declare_parameter<double>("crossing_fence.handback_dist_m", 1.0);
+  p.crossing_fence_latch_release_dist_m =
+    declare_parameter<double>("crossing_fence.latch_release_dist_m", 40.0);
 
   p.topic_odometry =
     declare_parameter<std::string>("topic_odometry", "/localization/kinematic_state");
@@ -630,6 +649,8 @@ void StuckRecoverySupervisorNode::on_timer()
                         turn_in_place_state_name(turn_in_place_state_->state) +
                         "; standing down for it");
   }
+
+  update_crossing_fence_latch();
 
   switch (state_) {
     case State::NOMINAL:
@@ -1076,6 +1097,260 @@ std::optional<lanelet::Id> StuckRecoverySupervisorNode::recovery_disabled_lanele
 }
 
 // ---------------------------------------------------------------------------
+// [CROSSING-FENCE 2026-12-08] see crossing_fence.hpp
+// ---------------------------------------------------------------------------
+namespace
+{
+crossing_fence::Kind crossing_kind(const lanelet::ConstLanelet & ll)
+{
+  if (ll.attributeOr("pre_road_crossing", false) || ll.attributeOr("pre_common_crossing", false)) {
+    return crossing_fence::Kind::PRE;
+  }
+  if (ll.attributeOr("road_crossing", false) || ll.attributeOr("common_crossing", false)) {
+    return crossing_fence::Kind::CROSSING;
+  }
+  return crossing_fence::Kind::NONE;
+}
+
+bool point_in(const lanelet::BasicPoint2d & point, const lanelet::BasicPolygon2d & polygon)
+{
+  return !boost::geometry::disjoint(point, polygon);
+}
+}  // namespace
+
+std::array<lanelet::BasicPoint2d, 3> StuckRecoverySupervisorNode::footprint_points(
+  const geometry_msgs::msg::Pose & pose) const
+{
+  const double yaw = tf2::getYaw(pose.orientation);
+  const double c = std::cos(yaw);
+  const double s = std::sin(yaw);
+  const std::array<double, 3> offsets{0.0, base_to_front_m_, -base_to_rear_m_};
+  std::array<lanelet::BasicPoint2d, 3> out;
+  for (size_t k = 0; k < offsets.size(); ++k) {
+    out[k] = lanelet::BasicPoint2d(pose.position.x + c * offsets[k], pose.position.y + s * offsets[k]);
+  }
+  return out;
+}
+
+void StuckRecoverySupervisorNode::arm_crossing_fence()
+{
+  fence_.clear();
+  fence_zone_crossings_.clear();
+  fence_hit_.reset();
+  fence_stop_pose_.reset();
+  if (!param_.crossing_fence_enable || !route_ || !map_ready_ || !route_handler_ready_ || !odom_) {
+    return;
+  }
+  const auto map = route_handler_.getLaneletMapPtr();
+  if (!map) {
+    return;
+  }
+  lanelet::ConstLanelet ego_lanelet;
+  if (!find_ego_route_lanelet(&ego_lanelet)) {
+    RCLCPP_WARN(
+      get_logger(), "[episode %u] [CROSSING-FENCE] no route lanelet under ego; no fence armed",
+      episode_id_);
+    return;
+  }
+
+  // Lanelets the footprint already touches: standing on a pre is not entering it.
+  std::vector<int64_t> touched;
+  constexpr double search_margin = 0.1;
+  for (const auto & point : footprint_points(odom_->pose.pose)) {
+    const lanelet::BoundingBox2d bbox(
+      lanelet::BasicPoint2d(point.x() - search_margin, point.y() - search_margin),
+      lanelet::BasicPoint2d(point.x() + search_margin, point.y() + search_margin));
+    for (const auto & ll : map->laneletLayer.search(bbox)) {
+      if (point_in(point, ll.polygon2d().basicPolygon())) {
+        touched.push_back(ll.id());
+      }
+    }
+  }
+
+  // The route in driving order.  On an out-and-back route a lanelet appears twice; the active
+  // route window says which pass ego is on, so start looking there.
+  size_t search_from = 0;
+  const auto & w = active_route_window_;
+  if (w && w->valid && (now() - rclcpp::Time(w->header.stamp)).seconds() < 1.0 &&
+      w->route_uuid.uuid == route_->uuid.uuid) {
+    search_from = w->begin_segment;
+  }
+  std::vector<crossing_fence::RouteSegment> segments;
+  segments.reserve(route_->segments.size());
+  std::optional<size_t> start_segment;
+  for (size_t k = 0; k < route_->segments.size(); ++k) {
+    const auto & seg = route_->segments[k];
+    crossing_fence::RouteSegment out;
+    for (const auto & prim : seg.primitives) {
+      if (!map->laneletLayer.exists(prim.id)) {
+        continue;
+      }
+      const auto ll = map->laneletLayer.get(prim.id);
+      out.lanelets.push_back({prim.id, crossing_kind(ll)});
+      if (!start_segment && k >= search_from && prim.id == ego_lanelet.id()) {
+        start_segment = k;
+      }
+    }
+    if (map->laneletLayer.exists(seg.preferred_primitive.id)) {
+      out.length_m = lanelet::geometry::length2d(map->laneletLayer.get(seg.preferred_primitive.id));
+    }
+    segments.push_back(std::move(out));
+  }
+  if (!start_segment) {
+    RCLCPP_WARN(
+      get_logger(),
+      "[episode %u] [CROSSING-FENCE] ego lanelet %ld not found on the route; no fence armed",
+      episode_id_, static_cast<long>(ego_lanelet.id()));
+    return;
+  }
+
+  const auto selection = crossing_fence::select_fence(
+    segments, *start_segment, touched, param_.crossing_fence_lookahead_m);
+  for (const auto id : selection.fence_ids) {
+    fence_.push_back({id, map->laneletLayer.get(id).polygon2d().basicPolygon()});
+  }
+  for (const auto id : selection.zone_crossings) {
+    fence_zone_crossings_.push_back({id, map->laneletLayer.get(id).polygon2d().basicPolygon()});
+  }
+  if (fence_.empty()) {
+    RCLCPP_INFO(
+      get_logger(),
+      "[episode %u] [CROSSING-FENCE] no pre crossing within %.0f m ahead of lanelet %ld",
+      episode_id_, param_.crossing_fence_lookahead_m, static_cast<long>(ego_lanelet.id()));
+    return;
+  }
+  std::ostringstream ids;
+  for (size_t i = 0; i < fence_.size(); ++i) {
+    ids << (i ? "," : "") << fence_[i].id;
+  }
+  RCLCPP_INFO(
+    get_logger(),
+    "[episode %u] [CROSSING-FENCE] armed at lanelet(s) %s ahead of lanelet %ld: recovery stops "
+    "before them and hands back to lane driving",
+    episode_id_, ids.str().c_str(), static_cast<long>(ego_lanelet.id()));
+}
+
+std::optional<lanelet::Id> StuckRecoverySupervisorNode::fence_touched(
+  const geometry_msgs::msg::Pose & pose) const
+{
+  if (fence_.empty()) {
+    return std::nullopt;
+  }
+  for (const auto & point : footprint_points(pose)) {
+    for (const auto & f : fence_) {
+      if (point_in(point, f.polygon)) {
+        return f.id;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+void StuckRecoverySupervisorNode::apply_crossing_fence(autoware_planning_msgs::msg::Trajectory & traj)
+{
+  fence_hit_.reset();
+  if (fence_.empty() || traj.points.empty() || !odom_) {
+    return;
+  }
+  // Already touching it: nothing to drive, stand here.
+  if (const auto id = fence_touched(odom_->pose.pose)) {
+    fence_hit_ = id;
+    fence_stop_pose_ = odom_->pose.pose;
+    traj.points.clear();
+    return;
+  }
+  std::vector<geometry_msgs::msg::Pose> poses;
+  poses.reserve(traj.points.size());
+  for (const auto & point : traj.points) {
+    poses.push_back(point.pose);
+  }
+  const size_t from = find_nearest_index(poses, odom_->pose.pose).value_or(0);
+  std::vector<bool> touches(traj.points.size(), false);
+  std::optional<lanelet::Id> hit;
+  for (size_t i = from; i < traj.points.size(); ++i) {
+    if (const auto id = fence_touched(traj.points[i].pose)) {
+      touches[i] = true;
+      hit = id;
+      break;
+    }
+  }
+  const size_t cut = crossing_fence::first_fence_touch(touches, from);
+  if (cut >= traj.points.size()) {
+    return;
+  }
+  fence_hit_ = hit;
+  if (cut <= from) {
+    fence_stop_pose_ = odom_->pose.pose;
+    traj.points.clear();
+    return;
+  }
+  traj.points.resize(cut);
+  traj.points.back().longitudinal_velocity_mps = 0.0f;
+  fence_stop_pose_ = traj.points.back().pose;
+  RCLCPP_INFO_THROTTLE(
+    get_logger(), *get_clock(), 2000,
+    "[episode %u] [CROSSING-FENCE] %s plan cut %.2f m ahead, before lanelet %ld",
+    episode_id_, state_name(state_).c_str(),
+    distance2d(odom_->pose.pose, *fence_stop_pose_), static_cast<long>(*hit));
+}
+
+bool StuckRecoverySupervisorNode::crossing_fence_handback()
+{
+  if (!fence_hit_ || !fence_stop_pose_ || !odom_ || !is_stopped_) {
+    return false;
+  }
+  const double to_cut = distance2d(odom_->pose.pose, *fence_stop_pose_);
+  if (to_cut > param_.crossing_fence_handback_dist_m && !fence_touched(odom_->pose.pose)) {
+    return false;
+  }
+  FenceLatch latch;
+  latch.fence_id = *fence_hit_;
+  latch.zone_crossings = fence_zone_crossings_;
+  latch.pose = odom_->pose.pose;
+  fence_latch_ = latch;
+  RCLCPP_WARN(
+    get_logger(),
+    "[episode %u] [CROSSING-FENCE] %s reached the fence before lanelet %ld (%.2f m from the cut, "
+    "%.2f m off the path) -- handing back to lane driving; recovery latched off until lane "
+    "driving takes the robot onto the crossing",
+    episode_id_, state_name(state_).c_str(), static_cast<long>(*fence_hit_), to_cut,
+    reference_path_.empty() ? -1.0 : lateral_offset_from_path());
+  cooldown_until_ = this->now() + rclcpp::Duration::from_seconds(param_.cooldown_sec);
+  fence_.clear();
+  fence_hit_.reset();
+  fence_stop_pose_.reset();
+  transition(State::COOLDOWN, "[CROSSING-FENCE] handed back at the crossing fence");
+  return true;
+}
+
+void StuckRecoverySupervisorNode::update_crossing_fence_latch()
+{
+  if (!fence_latch_ || !odom_ || state_ == State::RECOVERY || state_ == State::TRANSIT) {
+    return;
+  }
+  const auto & pose = odom_->pose.pose;
+  const lanelet::BasicPoint2d base(pose.position.x, pose.position.y);
+  for (const auto & c : fence_latch_->zone_crossings) {
+    if (point_in(base, c.polygon)) {
+      RCLCPP_INFO(
+        get_logger(),
+        "[CROSSING-FENCE] latch at lanelet %ld released: lane driving took the robot onto "
+        "crossing %ld",
+        static_cast<long>(fence_latch_->fence_id), static_cast<long>(c.id));
+      fence_latch_.reset();
+      return;
+    }
+  }
+  const double travelled = distance2d(pose, fence_latch_->pose);
+  if (travelled > param_.crossing_fence_latch_release_dist_m) {
+    RCLCPP_INFO(
+      get_logger(), "[CROSSING-FENCE] latch at lanelet %ld released: %.1f m from where it was set",
+      static_cast<long>(fence_latch_->fence_id), travelled);
+    fence_latch_.reset();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // FSM steps
 // ---------------------------------------------------------------------------
 void StuckRecoverySupervisorNode::transition(State next, const std::string & reason)
@@ -1298,6 +1573,29 @@ void StuckRecoverySupervisorNode::step_suspect()
     return;
   }
 
+  // [CROSSING-FENCE 2026-12-08] Recovery already handed this robot back at a crossing fence:
+  // until lane driving has carried it onto the crossing (or far past it), the stop is lane
+  // driving's to wait out.  Without this a moving obstacle at the pre would start an episode
+  // that, standing on the pre, no longer counts the pre as "entered" -- and walks the robot
+  // over the crossing one hand-back at a time.
+  if (fence_latch_) {
+    if (force_requested_) {
+      force_requested_ = false;
+      RCLCPP_WARN(
+        get_logger(),
+        "[episode %u] [CROSSING-FENCE] forced recovery refused: handed back at the fence of "
+        "lanelet %ld and lane driving has not taken the robot onto the crossing yet",
+        episode_id_, static_cast<long>(fence_latch_->fence_id));
+    }
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 5000,
+      "[episode %u] [CROSSING-FENCE] stuck for %.1f s (blocked by '%s') but latched at the "
+      "fence of lanelet %ld -- waiting for lane driving instead of recovering",
+      episode_id_, (now - state_since_).seconds(), stop_source_module_.c_str(),
+      static_cast<long>(fence_latch_->fence_id));
+    return;
+  }
+
   if (mode_ == Mode::DETECT_ONLY) {
     RCLCPP_WARN_THROTTLE(
       get_logger(), *get_clock(), 5000,
@@ -1347,6 +1645,7 @@ void StuckRecoverySupervisorNode::enter_recovery(const std::string & why)
   // Due at once: the first escape goal is chosen by reselect_escape_goal() as soon as the
   // recovery costmap is up.
   goal_reselected_at_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  arm_crossing_fence();
   transition(State::RECOVERY, why + "; straight to freespace, PROBE bypassed");
 }
 
@@ -1563,6 +1862,9 @@ void StuckRecoverySupervisorNode::step_recovery()
   }
   if ((now - episode_since_).seconds() > param_.max_episode_duration_sec) {
     abort_episode("episode watchdog expired");
+    return;
+  }
+  if (crossing_fence_handback()) {
     return;
   }
   // What PROBE used to check before handing over, now done here: the recovery costmap has to
@@ -2208,6 +2510,12 @@ void StuckRecoverySupervisorNode::relay_recovery_trajectory()
   // Refusing the plan here would stop the robot for something beyond the brake's window,
   // which is exactly the stop-go continuous execution exists to remove.
 
+  apply_crossing_fence(traj);
+  if (traj.points.empty()) {
+    publish_hold_trajectory();
+    return;
+  }
+
   record_footprint_debug(traj);
   clamp_recovery_speed(traj);
 
@@ -2563,6 +2871,9 @@ void StuckRecoverySupervisorNode::step_transit()
   }
   if ((now - episode_since_).seconds() > param_.max_episode_duration_sec) {
     abort_episode("episode watchdog expired while lining up");
+    return;
+  }
+  if (crossing_fence_handback()) {
     return;
   }
 
@@ -3315,6 +3626,8 @@ void StuckRecoverySupervisorNode::adopt_plan(
   namespace fs_utils = autoware::freespace_planner::utils;
   adopted_plan_ = plan;
   adopted_reversing_ = fs_utils::get_reversing_indices(plan);
+  adopted_at_ = this->now();
+  adopted_route_at_ = route_published_at_;
   seg_prev_ = 0;
   seg_target_ = fs_utils::get_next_target_index(plan.points.size(), adopted_reversing_, 0);
   spent_since_ = this->now();
@@ -3409,17 +3722,114 @@ void StuckRecoverySupervisorNode::consider_candidate_plan()
   }
   const double cost_now = freespace_trajectory_ ? plan_obstruction(*freespace_trajectory_, nullptr)
                                                 : std::numeric_limits<double>::infinity();
-  const bool take = cost_new <= cost_now + param_.optimizer_tie_epsilon;
+  // [PLAN-HOLD 2026-12-08] The plan in hand is kept while it is good; see plan_switch.hpp.
+  // The old rule -- adopt whenever no costlier -- adopted every plan on open ground, where all
+  // of them cost 0, and A* from a slightly different start may pick a different shape.
+  const auto situation = plan_switch_situation(candidate, cost_new, cost_now);
+  const auto decision = plan_switch::decide(situation, param_.plan_hold);
   RCLCPP_INFO_THROTTLE(
     get_logger(), *get_clock(), 1000,
-    "[episode %u] optimizer: new plan J=%.3f%s vs current J=%.3f -> %s", episode_id_,
-    cost_new, flip ? " (incl. stop to change direction)" : "", cost_now,
-    take ? "switching" : "keeping the current plan");
-  if (take) {
+    "[episode %u] optimizer: new plan J=%.3f%s vs current J=%.3f%s, switch cost %.2f, plan age "
+    "%.1f s, %.2f m off it -> %s (%s)",
+    episode_id_, cost_new, flip ? " (incl. stop to change direction)" : "", cost_now,
+    situation.current_clear ? "" : " (blocked further along)", situation.switch_cost,
+    situation.age_sec, situation.deviation_m, decision.take ? "switching" : "keeping the current plan",
+    plan_switch::to_string(decision.reason));
+  if (decision.take) {
     std::ostringstream why;
-    why << std::fixed << std::setprecision(3) << "J " << cost_new << " <= " << cost_now;
+    why << std::fixed << std::setprecision(3) << plan_switch::to_string(decision.reason)
+        << ", J " << cost_new << " vs " << cost_now << ", switch cost " << situation.switch_cost;
     adopt_plan(candidate, why.str());
   }
+}
+
+plan_switch::Situation StuckRecoverySupervisorNode::plan_switch_situation(
+  const autoware_planning_msgs::msg::Trajectory & candidate, const double cost_new,
+  const double cost_now) const
+{
+  namespace fs_utils = autoware::freespace_planner::utils;
+  plan_switch::Situation s;
+  s.cost_new = cost_new;
+  s.cost_now = cost_now;
+  s.has_current = adopted_plan_.has_value() && adopted_plan_->points.size() >= 2;
+  if (!s.has_current || !odom_) {
+    return s;
+  }
+  const auto & plan = *adopted_plan_;
+  const size_t last = plan.points.size() - 1;
+  const size_t seg_begin = std::min(seg_prev_, last);
+  const size_t seg_end = std::clamp(seg_target_, seg_begin, last);
+  const auto & robot = odom_->pose.pose;
+
+  s.goal_changed = route_published_at_ > adopted_route_at_;
+  s.age_sec = (this->now() - adopted_at_).seconds();
+
+  // Robot against the segment it is driving.
+  std::vector<plan_switch::Point2> segment;
+  size_t nearest = seg_begin;
+  double nearest_d = std::numeric_limits<double>::infinity();
+  for (size_t i = seg_begin; i <= seg_end; ++i) {
+    const auto & q = plan.points[i].pose.position;
+    segment.push_back({q.x, q.y});
+    const double d = distance2d(plan.points[i].pose, robot);
+    if (d < nearest_d) {
+      nearest_d = d;
+      nearest = i;
+    }
+  }
+  s.deviation_m = plan_switch::distance_to_polyline({robot.position.x, robot.position.y}, segment);
+
+  // What is left of the plan in hand, from the robot on: is it still clear (Nav2's
+  // IsPathValid), and how far is the candidate from it.
+  autoware_planning_msgs::msg::Trajectory remaining;
+  remaining.header = plan.header;
+  remaining.points.assign(plan.points.begin() + static_cast<std::ptrdiff_t>(nearest), plan.points.end());
+  // The brake holding the robot on this plan settles it, whatever the costs say.
+  s.current_clear = !aeb_holding_;
+  if (s.current_clear && remaining.points.size() >= 2) {
+    s.current_clear =
+      plan_obstruction(remaining, nullptr, std::numeric_limits<double>::max()) <= 0.0;
+  }
+  std::vector<plan_switch::Point2> rest;
+  rest.reserve(remaining.points.size());
+  for (const auto & pt : remaining.points) {
+    rest.push_back({pt.pose.position.x, pt.pose.position.y});
+  }
+  std::vector<plan_switch::Point2> cand;
+  cand.reserve(candidate.points.size());
+  for (const auto & pt : candidate.points) {
+    cand.push_back({pt.pose.position.x, pt.pose.position.y});
+  }
+  const double gap = plan_switch::mean_gap(cand, rest, param_.plan_hold.compare_length_m);
+
+  int cusps_now = 0;
+  for (const auto r : adopted_reversing_) {
+    if (r > seg_prev_) {
+      ++cusps_now;
+    }
+  }
+  const int cusps_new = static_cast<int>(fs_utils::get_reversing_indices(candidate).size());
+
+  // Starting direction: the candidate's first moving point, against the plan in hand where
+  // the robot is on it.
+  const auto first_sign = [](const auto & pts, size_t from) {
+    for (size_t i = from; i < pts.size(); ++i) {
+      const double v = pts[i].longitudinal_velocity_mps;
+      if (std::abs(v) > 1e-3) {
+        return v > 0.0 ? 1 : -1;
+      }
+    }
+    return 0;
+  };
+  const int dir_new = first_sign(candidate.points, 1);
+  const int dir_now = first_sign(plan.points, nearest);
+  const bool direction_differs = dir_new != 0 && dir_now != 0 && dir_new != dir_now;
+
+  s.switch_cost = std::isfinite(gap)
+                    ? plan_switch::switching_cost(gap, cusps_new, cusps_now, direction_differs,
+                                                  param_.plan_hold)
+                    : std::numeric_limits<double>::infinity();
+  return s;
 }
 
 void StuckRecoverySupervisorNode::update_adopted_segment()
@@ -3527,7 +3937,8 @@ std::pair<size_t, size_t> StuckRecoverySupervisorNode::footprint_blocked_count_i
 
 double StuckRecoverySupervisorNode::plan_obstruction(
   const autoware_planning_msgs::msg::Trajectory & traj,
-  std::optional<std::pair<double, geometry_msgs::msg::Pose>> * first_blocked_out) const
+  std::optional<std::pair<double, geometry_msgs::msg::Pose>> * first_blocked_out,
+  const double lookahead_m) const
 {
   // The internal AEB's window, shared by the brake and the optimizer: from the pose nearest
   // the robot out to aeb_lookahead_m.
@@ -3566,7 +3977,7 @@ double StuckRecoverySupervisorNode::plan_obstruction(
   for (auto it = nearest; it != traj.points.end(); ++it) {
     const double step = (it != nearest) ? distance2d(std::prev(it)->pose, it->pose) : 0.0;
     arc += step;
-    if (arc > preset().aeb_lookahead_m) {
+    if (arc > (lookahead_m < 0.0 ? preset().aeb_lookahead_m : lookahead_m)) {
       break;
     }
     const auto [blocked, total] =
@@ -4193,6 +4604,12 @@ void StuckRecoverySupervisorNode::reset_for_new_mission(const std::string & why)
   last_sweep_ = CorridorResult{};
   cooldown_until_ = this->now();
   entry_pose_ = odom_ ? odom_->pose.pose : geometry_msgs::msg::Pose{};
+  if (fence_latch_) {
+    RCLCPP_INFO(
+      get_logger(), "[CROSSING-FENCE] latch at lanelet %ld released: %s",
+      static_cast<long>(fence_latch_->fence_id), why.c_str());
+  }
+  fence_latch_.reset();
 }
 
 void StuckRecoverySupervisorNode::discard_recovery_state()

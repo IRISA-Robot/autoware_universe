@@ -21,6 +21,8 @@ if(BUILD_TESTING)
   ament_auto_add_gtest(test_${PROJECT_NAME}
     test/test_mission_direction.cpp
     test/test_turn_in_place_gate.cpp
+    test/test_crossing_fence.cpp
+    test/test_plan_switch.cpp
   )
 endif()
 
