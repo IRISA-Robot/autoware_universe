@@ -43,12 +43,24 @@ int discretizeAngle(const double theta, const int theta_size)
   return static_cast<int>(std::round(normalize_radian(theta, 0.0) / angle_resolution)) % theta_size;
 }
 
+// [HALF-CELL 2026-12-08] Cell i of an OccupancyGrid covers [i, i+1) * resolution from the
+// origin, so a point belongs to cell floor(x / res) and the cell's centre is (i + 0.5) * res.
+// These two used round() and i * res, i.e. treated cell i as centred on i * res: every
+// footprint sample was looked up in the cell half a cell towards +x/+y of the one it is in.
+// The planner's picture of the obstacles was shifted 0.025 m per axis (0.035 m diagonally on
+// the 0.05 m recovery grid) towards -x/-y.  Weighted A* hugs obstacles, so on obstacles to
+// the -x/-y side of the robot its plans ended inside the 0.05 m-per-side margin it thought it
+// kept: replaying a recorded sim run, 7 plans had only 0.014-0.052 m of real clearance, and
+// the stuck-recovery supervisor (which reads the grid correctly) refused each of them as
+// "plan leaves the drivable area" -- 71 times in a row in one episode, the same squeeze.
+// Every user in this package (collision tables, EDT lookups, start/goal, node keys, the
+// start-escape mask) indexes cells, so floor + centre is consistent throughout.
 IndexXYT pose2index(
   const nav_msgs::msg::OccupancyGrid & costmap, const geometry_msgs::msg::Pose & pose_local,
   const int theta_size)
 {
-  const int index_x = std::round(pose_local.position.x / costmap.info.resolution);
-  const int index_y = std::round(pose_local.position.y / costmap.info.resolution);
+  const int index_x = static_cast<int>(std::floor(pose_local.position.x / costmap.info.resolution));
+  const int index_y = static_cast<int>(std::floor(pose_local.position.y / costmap.info.resolution));
   const int index_theta = discretizeAngle(tf2::getYaw(pose_local.orientation), theta_size);
   return {index_x, index_y, index_theta};
 }
@@ -58,8 +70,8 @@ geometry_msgs::msg::Pose index2pose(
 {
   geometry_msgs::msg::Pose pose_local;
 
-  pose_local.position.x = index.x * costmap.info.resolution;
-  pose_local.position.y = index.y * costmap.info.resolution;
+  pose_local.position.x = (index.x + 0.5) * costmap.info.resolution;
+  pose_local.position.y = (index.y + 0.5) * costmap.info.resolution;
 
   const double angle_resolution = 2.0 * M_PI / theta_size;
   const double yaw = index.theta * angle_resolution;

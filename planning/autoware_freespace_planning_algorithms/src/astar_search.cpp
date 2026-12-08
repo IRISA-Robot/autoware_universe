@@ -345,6 +345,24 @@ void AstarSearch::expandNodes(AstarNode & current_node, const bool is_back)
       next_node->status == NodeStatus::Closed || detectCollisionWithEscape(next_index, next_pose))
       continue;
 
+    // [INTERP-CHECK 2026-12-08] With adapt_expansion_distance a step can be longer than
+    // expansion_distance, and getWaypoints() fills it with intermediate poses that were never
+    // collision checked -- the output could clip an obstacle between two valid nodes.  Check
+    // exactly the poses getWaypoints() will emit (same chord, same n, same arc parameter).
+    if (astar_param_.adapt_expansion_distance) {
+      const double chord = calc_distance2d(next_pose, current_pose);
+      const int n = static_cast<int>(chord / min_expansion_dist_);
+      bool clipped = false;
+      for (int i = 1; i < n && !clipped; ++i) {
+        const auto mid_pose = kinematic_bicycle_model::getPose(
+          current_pose, collision_vehicle_shape_.base_length, steering,
+          ((chord * i) / n) * direction);
+        const auto mid_index = pose2index(costmap_, mid_pose, planner_common_param_.theta_size);
+        clipped = isOutOfRange(mid_index) || detectCollisionWithEscape(mid_index, mid_pose);
+      }
+      if (clipped) continue;
+    }
+
     const auto obs_edt = getObstacleEDT(next_index);
     const bool is_direction_switch =
       (current_node.parent != nullptr) && (is_back != current_node.is_back);

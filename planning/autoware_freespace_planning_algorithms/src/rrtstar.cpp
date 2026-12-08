@@ -59,8 +59,9 @@ bool RRTStar::makePlan(
   goal_pose_ = global2local(costmap_, goal_pose);
 
   const auto is_obstacle_free = [&](const rrtstar_core::Pose & pose) {
-    const int index_x = std::round(pose.x / costmap_.info.resolution);
-    const int index_y = std::round(pose.y / costmap_.info.resolution);
+    // [HALF-CELL 2026-12-08] Same cell convention as pose2index (floor), see abstract_algorithm.cpp.
+    const int index_x = static_cast<int>(std::floor(pose.x / costmap_.info.resolution));
+    const int index_y = static_cast<int>(std::floor(pose.y / costmap_.info.resolution));
     const int index_theta = discretizeAngle(pose.yaw, planner_common_param_.theta_size);
     geometry_msgs::msg::Pose pose_local;
     pose_local.position.x = pose.x;
