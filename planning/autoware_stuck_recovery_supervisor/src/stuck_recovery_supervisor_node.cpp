@@ -355,6 +355,8 @@ void StuckRecoverySupervisorNode::load_parameters()
     declare_parameter<double>("always.frenet.boxed_speed_mps", p.always_frenet_boxed_speed_mps);
   p.always_frenet_commit_dist_m =
     declare_parameter<double>("always.frenet.commit_dist_m", p.always_frenet_commit_dist_m);
+  p.always_frenet_disable_tag_lookahead_m = declare_parameter<double>(
+    "always.frenet.disable_tag_lookahead_m", p.always_frenet_disable_tag_lookahead_m);
   p.always_frenet_w_side_flip =
     declare_parameter<double>("always.frenet.w_side_flip", p.always_frenet_w_side_flip);
   p.always_frenet_switch_margin =
@@ -5842,6 +5844,44 @@ void StuckRecoverySupervisorNode::update_reference_following()
       break;
     }
   }
+  // [RECOVERY-ALWAYS 2026-12-10] Lanelet tag disable_frenet=true (route lanelets only): there
+  // the robot keeps to lane driving's path itself, d = 0 -- it still stops short behind an
+  // obstacle and still hands to A* when boxed in, but never shifts.  Checked under the robot
+  // and along the path up to always.frenet.disable_tag_lookahead_m, so a shift taken before
+  // the tagged lanelet is eased back to the path before the robot gets there.
+  bool lock_d0 = false;
+  if (const auto map = route_handler_.getLaneletMapPtr(); map && map_ready_) {
+    const auto tagged_at = [&](const double x, const double y) {
+      const lanelet::BasicPoint2d q(x, y);
+      const lanelet::BoundingBox2d bbox(
+        lanelet::BasicPoint2d(x - 0.05, y - 0.05), lanelet::BasicPoint2d(x + 0.05, y + 0.05));
+      for (const auto & ll : map->laneletLayer.search(bbox)) {
+        if (
+          ll.attributeOr("disable_frenet", false) && route_handler_.isRouteLanelet(ll) &&
+          !boost::geometry::disjoint(q, ll.polygon2d().basicPolygon())) {
+          return true;
+        }
+      }
+      return false;
+    };
+    lock_d0 = tagged_at(odom_->pose.pose.position.x, odom_->pose.pose.position.y);
+    for (size_t k = 0; !lock_d0 && k < idx.size(); k += 2) {
+      if (arc[k] > param_.always_frenet_disable_tag_lookahead_m) {
+        break;
+      }
+      const auto & r = reference_path_[idx[k]].position;
+      lock_d0 = tagged_at(r.x, r.y);
+    }
+  }
+  if (lock_d0 != frenet_locked_) {
+    frenet_locked_ = lock_d0;
+    RCLCPP_INFO(
+      get_logger(), "[always] %s", lock_d0 ? "lanelet tagged disable_frenet: following the path, no shifts"
+                                            : "left the disable_frenet lanelets: shifts allowed again");
+  }
+  if (lock_d0) {
+    frenet_side_ = 0;
+  }
   if (!commit_ok && frenet_side_ != 0 && std::abs(d0) < 0.15) {
     frenet_side_ = 0;  // nothing close on the path and back on it: no side to keep
   }
@@ -5850,6 +5890,9 @@ void StuckRecoverySupervisorNode::update_reference_following()
   const int n_side = static_cast<int>(std::round(param_.always_frenet_max_offset_m / step));
   for (int j = -n_side; j <= n_side; ++j) {
     const double target = j * step;
+    if (lock_d0 && j != 0) {
+      continue;
+    }
     for (const double length : param_.always_frenet_lengths_m) {
       if (length < 0.5) {
         continue;

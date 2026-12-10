@@ -430,7 +430,8 @@ private:
     double always_frenet_max_curvature{1.2};    // steering cap (min radius 0.6 m) [1/m]
     double always_frenet_max_lateral_accel{0.5};
     double always_frenet_boxed_speed_mps{0.1};  // slower than this with no way through = boxed in
-    double always_frenet_commit_dist_m{8.0};   // commit to a side only for an obstacle this close on the path
+    double always_frenet_commit_dist_m{8.0};
+    double always_frenet_disable_tag_lookahead_m{6.0};  // see the disable_frenet lanelet tag   // commit to a side only for an obstacle this close on the path
     double always_frenet_w_side_flip{3.0};     // extra cost for the side opposite the committed one
     double always_frenet_switch_margin{0.3};   // a new shift must be this much cheaper
     double always_frenet_wall_margin_m{0.0};    // clearance to the lanelet walls for a shift [m]
@@ -822,6 +823,7 @@ private:
   double frenet_target_d_{0.0};
   bool goal_holding_{false};
   int frenet_side_{0};  // -1 right, 0 none, +1 left
+  bool frenet_locked_{false};  // on / near a lanelet tagged disable_frenet: d = 0 only
   // [RECOVERY-ALWAYS 2026-12-10] Perception objects, as whole shapes: the points layer holds
   // only the faces the lidar sees (a parked car is a bumper-wide line with an empty body).
   autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr objects_{};
