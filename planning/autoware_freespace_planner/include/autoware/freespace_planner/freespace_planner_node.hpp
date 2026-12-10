@@ -130,7 +130,13 @@ private:
   rclcpp::Publisher<autoware_internal_debug_msgs::msg::Float64Stamped>::SharedPtr
     processing_time_pub_;
 
-  rclcpp::Subscription<LaneletRoute>::SharedPtr route_sub_;
+  // [STUCK-RECOVERY] Polled from onTimer() like the grid and odometry, not a callback.  A failed
+  // HA* search runs the whole time_limit and the 10 Hz timer is overdue again when it returns;
+  // the executor serves ready timers first, so a route CALLBACK could starve for minutes while
+  // the planner kept failing on the goal it already had -- every new goal the supervisor sent
+  // to get out of that was never seen.
+  autoware_utils::InterProcessPollingSubscriber<LaneletRoute, autoware_utils::polling_policy::Newest>
+    route_sub_{this, "~/input/route", rclcpp::QoS{1}.transient_local()};
 
   autoware_utils::InterProcessPollingSubscriber<OccupancyGrid> occupancy_grid_sub_{
     this, "~/input/occupancy_grid"};

@@ -93,11 +93,6 @@ FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_opti
   // Planning
   initializePlanningAlgorithm();
 
-  // Subscribers
-  route_sub_ = create_subscription<LaneletRoute>(
-    "~/input/route", rclcpp::QoS{1}.transient_local(),
-    std::bind(&FreespacePlannerNode::onRoute, this, _1));
-
   // Publishers
   {
     rclcpp::QoS qos{1};
@@ -306,6 +301,10 @@ void FreespacePlannerNode::onOdometry(const Odometry::ConstSharedPtr msg)
 void FreespacePlannerNode::updateData()
 {
   occupancy_grid_ = occupancy_grid_sub_.take_data();
+
+  if (const auto route = route_sub_.take_data()) {
+    onRoute(route);
+  }
 
   {
     auto msgs = odom_sub_.take_data();
