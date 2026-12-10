@@ -20,6 +20,8 @@
 #include <autoware_lanelet2_extension/utility/utilities.hpp>
 
 #include <autoware_map_msgs/msg/lanelet_map_bin.hpp>
+#include <autoware_utils/math/normalization.hpp>
+#include <tf2/utils.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 
 #include <fmt/format.h>
@@ -27,6 +29,8 @@
 #include <lanelet2_core/geometry/LineString.h>
 
 #include <algorithm>
+#include <cmath>
+#include <optional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -73,6 +77,10 @@ MissionPlanner::MissionPlanner(const rclcpp::NodeOptions & options)
   minimum_reroute_length_ = declare_parameter<double>("minimum_reroute_length");
   allow_reroute_in_autonomous_mode_ = declare_parameter<bool>("allow_reroute_in_autonomous_mode");
   goal_lanelet_transparency_ = declare_parameter<float>("goal_lanelet_transparency");
+  arrival_check_route_progress_ =
+    declare_parameter<bool>("arrival_check_route_progress", false);
+  arrival_check_route_distance_ =
+    declare_parameter<double>("arrival_check_route_distance", 4.0);
   planner_ = plugin_loader_.createSharedInstance(
     "autoware::mission_planner_universe::lanelet2::DefaultPlanner");
   planner_->initialize(this);
@@ -178,8 +186,26 @@ void MissionPlanner::on_odometry(const Odometry::ConstSharedPtr msg)
     PoseStamped pose;
     pose.header = odometry_->header;
     pose.pose = odometry_->pose.pose;
+    if (arrival_check_route_progress_) {
+      update_route_progress(pose.pose);
+    }
     if (arrival_checker_.is_arrived(pose)) {
-      change_state(RouteState::ARRIVED);
+      bool route_ok = true;
+      if (arrival_check_route_progress_) {
+        // Unknown progress (never matched a route lanelet) keeps the plain pose check.
+        const auto left = remaining_route_distance(pose.pose);
+        route_ok = !left || *left <= arrival_check_route_distance_;
+        if (!route_ok) {
+          RCLCPP_INFO_THROTTLE(
+            get_logger(), *get_clock(), 5000,
+            "arrival: the pose is within the goal tolerance but %.1f m of the route are left "
+            "(segment %d of %zu) -- not arrived",
+            *left, route_progress_index_, current_route_ ? current_route_->segments.size() : 0);
+        }
+      }
+      if (route_ok) {
+        change_state(RouteState::ARRIVED);
+      }
     }
   }
 }
@@ -194,6 +220,107 @@ void MissionPlanner::on_map(const LaneletMapBin::ConstSharedPtr msg)
   map_ptr_ = msg;
   lanelet_map_ptr_ = std::make_shared<lanelet::LaneletMap>();
   lanelet::utils::conversion::fromBinMsg(*map_ptr_, lanelet_map_ptr_);
+}
+
+namespace
+{
+// Arc length of `p` along the lanelet's centerline, clamped to [0, length].
+double arc_along(const lanelet::ConstLanelet & ll, const geometry_msgs::msg::Pose & p)
+{
+  const auto c = lanelet::utils::to2D(ll.centerline());
+  const double len = static_cast<double>(lanelet::geometry::length(c));
+  const lanelet::BasicPoint2d q(p.position.x, p.position.y);
+  return std::clamp(lanelet::geometry::toArcCoordinates(c, q).length, 0.0, len);
+}
+
+// Direction of travel along the lanelet near `p`.
+double lane_yaw_at(const lanelet::ConstLanelet & ll, const geometry_msgs::msg::Pose & p)
+{
+  const auto c = lanelet::utils::to2D(ll.centerline());
+  const double len = static_cast<double>(lanelet::geometry::length(c));
+  const double s = arc_along(ll, p);
+  const auto a = lanelet::geometry::interpolatedPointAtDistance(c, std::max(0.0, s - 0.5));
+  const auto b = lanelet::geometry::interpolatedPointAtDistance(c, std::min(len, s + 0.5));
+  return std::atan2(b.y() - a.y(), b.x() - a.x());
+}
+}  // namespace
+
+void MissionPlanner::update_route_progress(const geometry_msgs::msg::Pose & pose)
+{
+  if (!current_route_ || !lanelet_map_ptr_ || current_route_->segments.empty()) {
+    return;
+  }
+  const lanelet::BasicPoint2d q(pose.position.x, pose.position.y);
+  const double yaw = tf2::getYaw(pose.orientation);
+  const auto & segs = current_route_->segments;
+  // Monotonic: the first segment at or after the current progress that the robot stands in,
+  // facing its direction of travel.  A route that passes the same lanelet twice (a loop back
+  // to the start) is therefore only counted at its later pass once the robot got there.
+  const int from = std::max(0, route_progress_index_);
+  for (int i = from; i < static_cast<int>(segs.size()); ++i) {
+    for (const auto & prim : segs[i].primitives) {
+      if (!lanelet_map_ptr_->laneletLayer.exists(prim.id)) {
+        continue;
+      }
+      const auto ll = lanelet_map_ptr_->laneletLayer.get(prim.id);
+      if (!lanelet::geometry::inside(ll, q)) {
+        continue;
+      }
+      // A reversed segment is driven against its lanelet, nose or tail first: no heading test.
+      if (!segs[i].is_reversed) {
+        const double d = autoware_utils::normalize_radian(yaw - lane_yaw_at(ll, pose));
+        if (std::abs(d) > M_PI_2) {
+          continue;
+        }
+      }
+      route_progress_index_ = i;
+      return;
+    }
+  }
+}
+
+std::optional<double> MissionPlanner::remaining_route_distance(
+  const geometry_msgs::msg::Pose & pose) const
+{
+  if (!current_route_ || !lanelet_map_ptr_ || route_progress_index_ < 0) {
+    return std::nullopt;
+  }
+  const auto & segs = current_route_->segments;
+  const int last = static_cast<int>(segs.size()) - 1;
+  const auto get = [&](const int i) -> std::optional<lanelet::ConstLanelet> {
+    const auto id = segs[i].preferred_primitive.id;
+    if (!lanelet_map_ptr_->laneletLayer.exists(id)) {
+      return std::nullopt;
+    }
+    return lanelet_map_ptr_->laneletLayer.get(id);
+  };
+  const auto length = [](const lanelet::ConstLanelet & ll) -> double {
+    return lanelet::geometry::length(lanelet::utils::to2D(ll.centerline()));
+  };
+  // Distance from the start of segment i (in its direction of travel) to `p`.
+  const auto travelled = [&](const int i, const lanelet::ConstLanelet & ll, const Pose & p) -> double {
+    const double s = arc_along(ll, p);
+    return segs[i].is_reversed ? length(ll) - s : s;
+  };
+  const int i = route_progress_index_;
+  const auto here = get(i);
+  const auto goal_ll = get(last);
+  if (!here || !goal_ll) {
+    return std::nullopt;
+  }
+  if (i == last) {
+    return std::max(0.0, travelled(last, *goal_ll, current_route_->goal_pose) -
+                           travelled(last, *goal_ll, pose));
+  }
+  double left = length(*here) - travelled(i, *here, pose);
+  for (int k = i + 1; k < last; ++k) {
+    const auto ll = get(k);
+    if (!ll) {
+      return std::nullopt;
+    }
+    left += length(*ll);
+  }
+  return left + travelled(last, *goal_ll, current_route_->goal_pose);
 }
 
 Pose MissionPlanner::transform_pose(const Pose & pose, const Header & header)
@@ -494,6 +621,7 @@ void MissionPlanner::change_route(const LaneletRoute & route)
   goal.uuid = route.uuid;
 
   current_route_ = std::make_shared<LaneletRoute>(route);
+  route_progress_index_ = -1;
   planner_->updateRoute(route);
   // Bidirectional-driving support: the route's final segment tells us whether ego approaches the
   // goal traveling in the inverted (reverse) direction of the goal lanelet -- if so, arrival must

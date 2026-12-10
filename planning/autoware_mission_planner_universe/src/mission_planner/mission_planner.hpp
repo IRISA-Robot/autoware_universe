@@ -107,6 +107,18 @@ private:
   LaneletRoute::ConstSharedPtr current_route_;
   lanelet::LaneletMapPtr lanelet_map_ptr_{nullptr};
 
+  // [ARRIVAL-ROUTE-PROGRESS 2026-12-10] The arrival checker judges the goal by pose alone, with
+  // a 3 m lateral band and the opposite heading accepted: a robot standing in the OTHER lane
+  // beside the goal -- at the start of a route that first loops round to reach it -- was
+  // ARRIVED before it moved.  With this on, arrival also needs the robot to be near the goal
+  // ALONG THE ROUTE: its progress through the route's segments is tracked (monotonic, matched
+  // by lanelet polygon and heading), and the distance left along the route must be small.
+  bool arrival_check_route_progress_{false};
+  double arrival_check_route_distance_{4.0};
+  int route_progress_index_{-1};  // last route segment the robot was matched in; -1 unknown
+  void update_route_progress(const geometry_msgs::msg::Pose & pose);
+  std::optional<double> remaining_route_distance(const geometry_msgs::msg::Pose & pose) const;
+
   void on_odometry(const Odometry::ConstSharedPtr msg);
   void on_operation_mode_state(const OperationModeState::ConstSharedPtr msg);
   void on_map(const LaneletMapBin::ConstSharedPtr msg);
