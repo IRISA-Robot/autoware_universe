@@ -374,6 +374,12 @@ void StuckRecoverySupervisorNode::load_parameters()
     declare_parameter<double>("always.frenet.stop_decel", p.always_frenet_stop_decel);
   p.always_frenet_astar_after_sec =
     declare_parameter<double>("always.frenet.astar_after_sec", p.always_frenet_astar_after_sec);
+  p.always_frenet_aeb_astar_after_sec = declare_parameter<double>(
+    "always.frenet.aeb_astar_after_sec", p.always_frenet_aeb_astar_after_sec);
+  p.always_frenet_aeb_resume_moved_m = declare_parameter<double>(
+    "always.frenet.aeb_resume_moved_m", p.always_frenet_aeb_resume_moved_m);
+  p.always_frenet_aeb_resume_after_sec = declare_parameter<double>(
+    "always.frenet.aeb_resume_after_sec", p.always_frenet_aeb_resume_after_sec);
   p.always_frenet_w_offset = declare_parameter<double>("always.frenet.w_offset", p.always_frenet_w_offset);
   p.always_frenet_w_change = declare_parameter<double>("always.frenet.w_change", p.always_frenet_w_change);
   p.always_frenet_w_length = declare_parameter<double>("always.frenet.w_length", p.always_frenet_w_length);
@@ -5219,6 +5225,7 @@ void StuckRecoverySupervisorNode::enter_always(const std::string & why)
   always_alt_goal_ = false;
   always_failed_goals_.clear();
   always_astar_since_ = now;
+  frenet_aeb_handover_pose_.reset();
   transition(State::RECOVERY, why);
 }
 
@@ -6049,8 +6056,40 @@ void StuckRecoverySupervisorNode::update_reference_following()
     give_up("boxed in");
     return;
   }
+  // Held by the brake for long enough: A* as well.  Frenet and the recovery AEB judge the same
+  // path by different checks, and where they disagree -- frenet clear, the AEB blocked, as in
+  // a gap only a few cm wider than the footprint -- frenet kept offering the path, the AEB kept
+  // holding it, and the robot stood there until the test timed out (2026-12-10, poles 0.90 m
+  // apart).  Nothing else ends that: boxed-in never starts, because frenet sees a way through.
+  // Someone crossing in front holds the brake only briefly and releases it before this.
+  if (
+    following_reference_ && !final_approach && aeb_holding_ &&
+    speed_now < param_.always_frenet_boxed_speed_mps &&
+    (now - aeb_hold_since_).seconds() >= param_.always_frenet_aeb_astar_after_sec) {
+    RCLCPP_WARN(
+      get_logger(), "[always] brake held the frenet path %.1f s (%s): handing to A*",
+      (now - aeb_hold_since_).seconds(), aeb_reason_.c_str());
+    frenet_aeb_handover_pose_ = odom_->pose.pose;
+    frenet_aeb_handover_at_ = now;
+    frenet_blocked_since_.reset();
+    give_up("brake held the frenet path");
+    return;
+  }
   // Coming back from A*: only once a shift is clear all the way, for a moment.
   if (!following_reference_) {
+    if (frenet_aeb_handover_pose_) {
+      // Frenet judged the held path clear and would take it again; not before the robot has
+      // left that spot.
+      if (
+        distance2d(*frenet_aeb_handover_pose_, odom_->pose.pose) <
+          param_.always_frenet_aeb_resume_moved_m &&
+        (now - frenet_aeb_handover_at_).seconds() < param_.always_frenet_aeb_resume_after_sec) {
+        reference_clear_since_.reset();
+        frenet_trajectory_.reset();
+        return;
+      }
+      frenet_aeb_handover_pose_.reset();
+    }
     if (!fully_free && stop_at < param_.always_frenet_resume_free_m) {
       reference_clear_since_.reset();
       frenet_trajectory_.reset();
@@ -6261,6 +6300,7 @@ void StuckRecoverySupervisorNode::step_always()
     reference_clear_since_.reset();
     frenet_trajectory_.reset();
     frenet_blocked_since_.reset();
+    frenet_aeb_handover_pose_.reset();
     frenet_target_d_ = 0.0;
     frenet_side_ = 0;
     transition(State::NOMINAL, "mode always: not autonomous, no route, emergency or turning in place");

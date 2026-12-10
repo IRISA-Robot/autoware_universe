@@ -444,6 +444,9 @@ private:
     double always_frenet_stop_gap_m{0.5};       // stop this far short of first contact [m]
     double always_frenet_stop_decel{0.8};       // velocity profile into that stop [m/s^2]
     double always_frenet_astar_after_sec{4.0};  // boxed in this long: hand to A*
+    double always_frenet_aeb_astar_after_sec{3.0};  // brake held the frenet path this long: A*
+    double always_frenet_aeb_resume_moved_m{1.5};   // ...and no frenet again before moving this far
+    double always_frenet_aeb_resume_after_sec{20.0};  // ...or this long has passed
     double always_frenet_w_offset{1.0};
     double always_frenet_w_change{0.5};
     double always_frenet_w_length{1.0};
@@ -820,6 +823,11 @@ private:
   bool following_reference_{false};
   std::optional<autoware_planning_msgs::msg::Trajectory> frenet_trajectory_{};
   std::optional<rclcpp::Time> frenet_blocked_since_{};
+  // [RECOVERY-ALWAYS 2026-12-10] Where and when the recovery AEB made frenet hand over to A*.
+  // Frenet judged that path clear and would pick it again at once; it waits for the robot to
+  // have moved on (or for a timeout) before taking over again.
+  std::optional<geometry_msgs::msg::Pose> frenet_aeb_handover_pose_{};
+  rclcpp::Time frenet_aeb_handover_at_{0, 0, RCL_ROS_TIME};
   double frenet_target_d_{0.0};
   bool goal_holding_{false};
   int frenet_side_{0};  // -1 right, 0 none, +1 left
