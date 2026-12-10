@@ -824,6 +824,17 @@ private:
   bool goal_holding_{false};
   int frenet_side_{0};  // -1 right, 0 none, +1 left
   bool frenet_locked_{false};  // on / near a lanelet tagged disable_frenet: d = 0 only
+  // [RECOVERY-ALWAYS 2026-12-10] A* that finds nothing for its goal publishes nothing, so the
+  // rolling goal used to be aimed at for ever.  After goal_retry_sec without a usable plan the
+  // goal is moved: other poses along the path, nearer first, shifted sideways.
+  bool always_alt_goal_{false};
+  std::vector<geometry_msgs::msg::Pose> always_failed_goals_{};
+  rclcpp::Time always_plan_ok_at_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time always_goal_set_at_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time always_astar_since_{0, 0, RCL_ROS_TIME};
+  void always_handle_astar_starvation();
+  bool always_place_alternative_goal();
+  bool always_goal_failed_before(const geometry_msgs::msg::Pose & pose) const;
   // [RECOVERY-ALWAYS 2026-12-10] Perception objects, as whole shapes: the points layer holds
   // only the faces the lidar sees (a parked car is a bumper-wide line with an empty body).
   autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr objects_{};

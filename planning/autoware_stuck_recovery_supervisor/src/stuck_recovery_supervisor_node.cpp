@@ -3823,6 +3823,7 @@ void StuckRecoverySupervisorNode::consider_candidate_plan()
       episode_id_, aeb_reason_.c_str());
     return;
   }
+  always_plan_ok_at_ = now;  // freespace answered the goal with something drivable
 
   bool flip = false;
   const double cost_new = plan_cost(candidate, &flip);
@@ -5215,6 +5216,9 @@ void StuckRecoverySupervisorNode::enter_always(const std::string & why)
   last_valid_plan_ = now;
   spent_since_ = now;
   goal_reselected_at_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  always_alt_goal_ = false;
+  always_failed_goals_.clear();
+  always_astar_since_ = now;
   transition(State::RECOVERY, why);
 }
 
@@ -5400,8 +5404,22 @@ void StuckRecoverySupervisorNode::place_rolling_goal()
   const bool grid_ok = costmap_is_fresh();
   const auto now = this->now();
 
+  // An alternative goal (always_place_alternative_goal()) is kept until it is reached, passed
+  // or blocked -- it is nearer than always_goal_replace_within_m on purpose.
+  bool force = false;
+  if (always_alt_goal_) {
+    if (
+      escape_goal_ && goal_is_ahead(*escape_goal_) && distance2d(ego, *escape_goal_) > 1.0 &&
+      (!grid_ok || footprint_is_free(*escape_goal_))) {
+      return;
+    }
+    always_alt_goal_ = false;
+    force = true;
+    RCLCPP_INFO(get_logger(), "[always] alternative goal reached or unusable; rolling goal again");
+  }
+
   // Is the goal in hand still good?
-  bool need = !escape_goal_ || !goal_is_ahead(*escape_goal_) ||
+  bool need = force || !escape_goal_ || !goal_is_ahead(*escape_goal_) ||
               distance2d(ego, *escape_goal_) < param_.always_goal_replace_within_m;
   bool blocked = false;
   if (!need && grid_ok && !footprint_is_free(*escape_goal_)) {
@@ -5438,7 +5456,7 @@ void StuckRecoverySupervisorNode::place_rolling_goal()
       if (!grid_ok) {
         return true;  // no grid yet: aim and let the brake judge
       }
-      return pose_is_on_grid(p) &&
+      return pose_is_on_grid(p) && !always_goal_failed_before(p) &&
              footprint_is_free_with_margin(p, preset().goal_shape_margin_m, param_.occupancy_threshold);
     };
     size_t target = reference_path_.size() - 1;
@@ -5475,6 +5493,7 @@ void StuckRecoverySupervisorNode::place_rolling_goal()
   goal_candidates_ = {*goal};
   goal_index_ = 0;
   if (publish_current_goal()) {
+    always_goal_set_at_ = now;
     RCLCPP_INFO_THROTTLE(
       get_logger(), *get_clock(), 2000, "[always] rolling goal at (%.2f, %.2f)%s",
       escape_goal_->position.x, escape_goal_->position.y, blocked ? " (the old one is blocked)" : "");
@@ -5531,6 +5550,13 @@ void StuckRecoverySupervisorNode::update_reference_following()
       RCLCPP_INFO(
         get_logger(), "[always] %s (%s)", on ? "driving the frenet path" : "driving the A* plan",
         why.c_str());
+      if (!on) {
+        always_astar_since_ = now;
+      }
+    }
+    if (on) {
+      always_alt_goal_ = false;
+      always_failed_goals_.clear();
     }
     following_reference_ = on;
   };
@@ -6092,6 +6118,141 @@ void StuckRecoverySupervisorNode::update_reference_following()
   set(true, fully_free ? "a shift is clear" : "following, stopping short");
 }
 
+bool StuckRecoverySupervisorNode::always_goal_failed_before(
+  const geometry_msgs::msg::Pose & pose) const
+{
+  return std::any_of(
+    always_failed_goals_.begin(), always_failed_goals_.end(),
+    [&](const auto & g) { return distance2d(g, pose) < 0.75; });
+}
+
+void StuckRecoverySupervisorNode::always_handle_astar_starvation()
+{
+  // [RECOVERY-ALWAYS 2026-12-10] Only while A* drives.  Live sim, slalom of four pedestrians:
+  // frenet boxed in, A* never found the rolling goal, and the robot stood for minutes with
+  // the recovery AEB "holding: off the plan" -- the plan in hand was an old background plan
+  // 1.25 m away, and nothing ever replaced it or the goal.
+  if (following_reference_ || !odom_) {
+    return;
+  }
+  const auto now = this->now();
+  // (1) A plan the robot is not on is not a plan: drop it and stand still (relay publishes a
+  // hold) until one made from here arrives.  The AEB's deviation brake would only stop the
+  // robot too, and kept doing so for as long as no new plan came.
+  if (adopted_plan_ && adopted_plan_->points.size() >= 2) {
+    double dev = std::numeric_limits<double>::max();
+    for (const auto & p : adopted_plan_->points) {
+      dev = std::min(dev, distance2d(p.pose, odom_->pose.pose));
+    }
+    if (dev > param_.aeb_max_deviation_m) {
+      RCLCPP_WARN(
+        get_logger(),
+        "[always] dropping the A* plan in hand: the robot is %.2f m off it (limit %.2f m); "
+        "standing still until a plan from here arrives",
+        dev, param_.aeb_max_deviation_m);
+      drop_adopted_plan();
+      freespace_trajectory_.reset();
+      aeb_holding_ = false;
+      aeb_raw_since_.reset();
+      aeb_clear_since_.reset();
+    }
+  }
+  // (2) No usable plan for this goal for goal_retry_sec: aim somewhere else.
+  if (!escape_goal_) {
+    return;
+  }
+  if (adopted_plan_ && !plan_is_spent_confirmed()) {
+    return;  // still driving a plan
+  }
+  rclcpp::Time since = always_plan_ok_at_;
+  if (always_goal_set_at_ > since) {
+    since = always_goal_set_at_;
+  }
+  if (always_astar_since_ > since) {
+    since = always_astar_since_;
+  }
+  const double waited = (now - since).seconds();
+  if (waited < preset().goal_retry_sec) {
+    return;
+  }
+  if (!always_goal_failed_before(*escape_goal_)) {
+    always_failed_goals_.push_back(*escape_goal_);
+  }
+  RCLCPP_WARN(
+    get_logger(), "[always] A* found no usable plan to (%.2f, %.2f) in %.1f s",
+    escape_goal_->position.x, escape_goal_->position.y, waited);
+  if (!always_place_alternative_goal()) {
+    // Every pose tried: start over, the world may have changed.
+    always_failed_goals_.clear();
+    always_goal_set_at_ = now;
+  }
+}
+
+bool StuckRecoverySupervisorNode::always_place_alternative_goal()
+{
+  if (!odom_ || reference_path_.size() < 2) {
+    return false;
+  }
+  const auto & ego = odom_->pose.pose;
+  const auto nearest = find_nearest_index(reference_path_, ego);
+  if (!nearest) {
+    return false;
+  }
+  const bool grid_ok = costmap_is_fresh();
+  std::vector<double> arc(reference_path_.size(), 0.0);
+  for (size_t i = *nearest + 1; i < reference_path_.size(); ++i) {
+    arc[i] = arc[i - 1] + distance2d(reference_path_[i - 1], reference_path_[i]);
+  }
+  // Nearer first: a goal just past what blocks the robot asks A* for one short manoeuvre,
+  // after which frenet can take the next obstacle.  Sideways offsets reach the gap beside it.
+  static constexpr double kAhead[] = {3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0};
+  static constexpr double kSide[] = {0.0, -0.5, 0.5, -1.0, 1.0, -1.5, 1.5};
+  for (const double s : kAhead) {
+    size_t idx = reference_path_.size();
+    for (size_t i = *nearest; i < reference_path_.size(); ++i) {
+      if (arc[i] >= s) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx >= reference_path_.size()) {
+      break;
+    }
+    const auto & base = reference_path_[idx];
+    const double yaw = tf2::getYaw(base.orientation);
+    for (const double d : kSide) {
+      geometry_msgs::msg::Pose p = base;
+      p.position.x -= std::sin(yaw) * d;
+      p.position.y += std::cos(yaw) * d;
+      if (
+        always_goal_failed_before(p) || !goal_is_ahead(p) || distance2d(ego, p) < 2.0 ||
+        (grid_ok &&
+         (!pose_is_on_grid(p) ||
+          !footprint_is_free_with_margin(
+            p, preset().goal_shape_margin_m, param_.occupancy_threshold)))) {
+        continue;
+      }
+      goal_candidates_ = {p};
+      goal_index_ = 0;
+      if (!publish_current_goal()) {
+        return false;
+      }
+      const auto now = this->now();
+      always_alt_goal_ = true;
+      always_goal_set_at_ = now;
+      goal_reselected_at_ = now;
+      RCLCPP_INFO(
+        get_logger(), "[always] trying an alternative goal %.1f m ahead, %+.1f m sideways, at (%.2f, %.2f)",
+        s, d, p.position.x, p.position.y);
+      return true;
+    }
+  }
+  RCLCPP_WARN(
+    get_logger(), "[always] no alternative goal left (%zu tried); starting over",
+    always_failed_goals_.size());
+  return false;
+}
+
 void StuckRecoverySupervisorNode::step_always()
 {
   if (!may_drive_always()) {
@@ -6140,6 +6301,7 @@ void StuckRecoverySupervisorNode::step_always()
       get_logger(), *get_clock(), 2000, "[always] waiting for a fresh recovery costmap");
   }
   consider_candidate_plan();
+  always_handle_astar_starvation();
   update_adopted_segment();
   place_rolling_goal();
   update_reference_following();
