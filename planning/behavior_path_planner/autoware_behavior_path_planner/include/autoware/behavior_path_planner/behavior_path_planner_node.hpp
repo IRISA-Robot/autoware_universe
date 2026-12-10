@@ -142,6 +142,7 @@ private:
   /// returns early in every other scenario, so the modules keep whatever state they had
   /// when they were last called -- see the reset in run() for why that matters.
   bool was_lane_driving_{false};
+  bool run_in_recovery_scenario_{false};
   LaneletMapBin::ConstSharedPtr map_ptr_{nullptr};
   LaneletRoute::ConstSharedPtr route_ptr_{nullptr};
   bool has_received_map_{false};

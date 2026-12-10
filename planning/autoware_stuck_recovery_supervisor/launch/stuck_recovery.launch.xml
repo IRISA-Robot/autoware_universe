@@ -28,6 +28,12 @@
        parameter files per dotted key, later file wins, so this holds only the handful of
        keys that differ. -->
   <arg name="recovery_freespace_planner_narrow_param_path"/>
+  <!-- [RECOVERY-ALWAYS 2026-12-10] Overlay applied over the base file on both instances (before the
+       narrow file, so narrow keeps its own values).  The component passes the base file itself when
+       there is nothing to overlay, which makes this a no-op. -->
+  <arg name="recovery_freespace_planner_overlay_param_path" default="$(var recovery_freespace_planner_param_path)"/>
+  <!-- [RECOVERY-ALWAYS 2026-12-10] costmap overlay (base file itself = no-op unless mode always) -->
+  <arg name="recovery_costmap_generator_overlay_param_path" default="$(var recovery_costmap_generator_param_path)"/>
 
   <group>
     <push-ros-namespace namespace="/planning"/>
@@ -73,6 +79,7 @@
         <remap from="~/output/points_occupancy_grid" to="costmap_generator/points_occupancy_grid"/>
         <param from="$(var vehicle_param_file)"/>
         <param from="$(var recovery_costmap_generator_param_path)"/>
+        <param from="$(var recovery_costmap_generator_overlay_param_path)"/>
         <extra_arg name="use_intra_process_comms" value="false"/>
       </composable_node>
 
@@ -98,6 +105,7 @@
         <remap from="is_completed" to="/planning/recovery/is_completed"/>
         <param from="$(var vehicle_param_file)"/>
         <param from="$(var recovery_freespace_planner_param_path)"/>
+        <param from="$(var recovery_freespace_planner_overlay_param_path)"/>
         <param name="planning_algorithm" value="$(var recovery_freespace_algorithm)"/>
         <extra_arg name="use_intra_process_comms" value="false"/>
       </composable_node>
@@ -124,6 +132,7 @@
         <remap from="is_completed" to="/planning/recovery/narrow/is_completed"/>
         <param from="$(var vehicle_param_file)"/>
         <param from="$(var recovery_freespace_planner_param_path)"/>
+        <param from="$(var recovery_freespace_planner_overlay_param_path)"/>
         <param from="$(var recovery_freespace_planner_narrow_param_path)"/>
         <param name="planning_algorithm" value="$(var recovery_freespace_algorithm)"/>
         <extra_arg name="use_intra_process_comms" value="false"/>

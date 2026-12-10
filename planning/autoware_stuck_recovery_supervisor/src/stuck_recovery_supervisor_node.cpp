@@ -95,7 +95,9 @@ const char * side_name(Side side)
 
 Mode parse_mode(const std::string & text)
 {
-  if (text == "recovery") {
+  // [RECOVERY-ALWAYS 2026-12-10] "always" is full recovery behaviour plus always_ (see
+  // load_parameters): every RECOVERY-mode gate applies to it unchanged.
+  if (text == "recovery" || text == "always") {
     return Mode::RECOVERY;
   }
   if (text == "probe") {
@@ -316,6 +318,67 @@ void StuckRecoverySupervisorNode::load_parameters()
     "road_crossing_hold_states", std::vector<int64_t>{1, 3, 4, 5, 8});
 
   mode_ = parse_mode(p.mode);
+  always_ = (p.mode == "always");
+  p.topic_behavior_path = declare_parameter<std::string>(
+    "topic_behavior_path", "/planning/scenario_planning/lane_driving/behavior_planning/path");
+  p.topic_objects = declare_parameter<std::string>("topic_objects", p.topic_objects);
+  p.always_goal_ahead_m = declare_parameter<double>("always.goal_ahead_m", p.always_goal_ahead_m);
+  p.always_goal_min_ahead_m =
+    declare_parameter<double>("always.goal_min_ahead_m", p.always_goal_min_ahead_m);
+  p.always_goal_replace_within_m =
+    declare_parameter<double>("always.goal_replace_within_m", p.always_goal_replace_within_m);
+  p.always_speed_limit_mps =
+    std::clamp(declare_parameter<double>("always.speed_limit_mps", p.always_speed_limit_mps), 0.05, 1.4);
+  p.always_use_reference_velocity =
+    declare_parameter<bool>("always.use_reference_velocity", p.always_use_reference_velocity);
+  p.always_preset_reselect_sec =
+    declare_parameter<double>("always.preset_reselect_sec", p.always_preset_reselect_sec);
+  p.always_behavior_path_timeout_sec =
+    declare_parameter<double>("always.behavior_path_timeout_sec", p.always_behavior_path_timeout_sec);
+  p.always_reference_follow = declare_parameter<bool>("always.reference_follow", p.always_reference_follow);
+  p.always_frenet_max_offset_m =
+    declare_parameter<double>("always.frenet.max_offset_m", p.always_frenet_max_offset_m);
+  p.always_frenet_offset_step_m =
+    declare_parameter<double>("always.frenet.offset_step_m", p.always_frenet_offset_step_m);
+  p.always_frenet_lengths_m =
+    declare_parameter<std::vector<double>>("always.frenet.lengths_m", p.always_frenet_lengths_m);
+  p.always_frenet_max_curvature =
+    declare_parameter<double>("always.frenet.max_curvature", p.always_frenet_max_curvature);
+  p.always_keep_preset_speed = declare_parameter<std::vector<std::string>>(
+    "always.keep_preset_speed", p.always_keep_preset_speed);
+  p.always_goal_hold_dist_m =
+    declare_parameter<double>("always.goal_hold_dist_m", p.always_goal_hold_dist_m);
+  p.always_goal_final_m = declare_parameter<double>("always.goal_final_m", p.always_goal_final_m);
+  p.always_frenet_wall_margin_m =
+    declare_parameter<double>("always.frenet.wall_margin_m", p.always_frenet_wall_margin_m);
+  p.always_frenet_boxed_speed_mps =
+    declare_parameter<double>("always.frenet.boxed_speed_mps", p.always_frenet_boxed_speed_mps);
+  p.always_frenet_commit_dist_m =
+    declare_parameter<double>("always.frenet.commit_dist_m", p.always_frenet_commit_dist_m);
+  p.always_frenet_w_side_flip =
+    declare_parameter<double>("always.frenet.w_side_flip", p.always_frenet_w_side_flip);
+  p.always_frenet_switch_margin =
+    declare_parameter<double>("always.frenet.switch_margin", p.always_frenet_switch_margin);
+  p.always_frenet_max_lateral_accel =
+    declare_parameter<double>("always.frenet.max_lateral_accel", p.always_frenet_max_lateral_accel);
+  p.always_frenet_resume_free_m =
+    declare_parameter<double>("always.frenet.resume_free_m", p.always_frenet_resume_free_m);
+  p.always_frenet_max_heading_rad =
+    declare_parameter<double>("always.frenet.max_heading_rad", p.always_frenet_max_heading_rad);
+  p.always_frenet_margin_m = declare_parameter<double>("always.frenet.margin_m", p.always_frenet_margin_m);
+  p.always_frenet_stop_gap_m =
+    declare_parameter<double>("always.frenet.stop_gap_m", p.always_frenet_stop_gap_m);
+  p.always_frenet_stop_decel =
+    declare_parameter<double>("always.frenet.stop_decel", p.always_frenet_stop_decel);
+  p.always_frenet_astar_after_sec =
+    declare_parameter<double>("always.frenet.astar_after_sec", p.always_frenet_astar_after_sec);
+  p.always_frenet_w_offset = declare_parameter<double>("always.frenet.w_offset", p.always_frenet_w_offset);
+  p.always_frenet_w_change = declare_parameter<double>("always.frenet.w_change", p.always_frenet_w_change);
+  p.always_frenet_w_length = declare_parameter<double>("always.frenet.w_length", p.always_frenet_w_length);
+  p.always_reference_clear_hold_sec =
+    declare_parameter<double>("always.reference_clear_hold_sec", p.always_reference_clear_hold_sec);
+  p.always_reference_lookahead_m =
+    declare_parameter<double>("always.reference_lookahead_m", p.always_reference_lookahead_m);
 
   // [TURN-IN-PLACE 2026-11-05] See mission_direction.hpp and turn_in_place_gate.hpp.
   // Read once at start-up like every other parameter here: the node has no
@@ -405,6 +468,20 @@ void StuckRecoverySupervisorNode::setup_interfaces()
     [this](const autoware_planning_msgs::msg::Trajectory::ConstSharedPtr msg) {
       trajectory_ = msg;
     });
+  if (always_) {
+    sub_behavior_path_ = create_subscription<autoware_planning_msgs::msg::Path>(
+      param_.topic_behavior_path, qos,
+      [this](const autoware_planning_msgs::msg::Path::ConstSharedPtr msg) {
+        behavior_path_ = msg;
+        behavior_path_at_ = this->now();
+      });
+    sub_objects_ = create_subscription<autoware_perception_msgs::msg::PredictedObjects>(
+      param_.topic_objects, rclcpp::QoS{1},
+      [this](const autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr msg) {
+        objects_ = msg;
+        objects_at_ = this->now();
+      });
+  }
   sub_map_ = create_subscription<autoware_map_msgs::msg::LaneletMapBin>(
     param_.topic_map, rclcpp::QoS{1}.transient_local(),
     [this](const autoware_map_msgs::msg::LaneletMapBin::ConstSharedPtr msg) {
@@ -1412,6 +1489,13 @@ void StuckRecoverySupervisorNode::transition(State next, const std::string & rea
 
 void StuckRecoverySupervisorNode::step_nominal()
 {
+  if (always_) {
+    // No stuck detection: recovery is the driver whenever there is a mission to drive.
+    if (may_drive_always()) {
+      enter_always("mode always: recovery drives the mission");
+    }
+    return;
+  }
   if (!is_stuck_candidate()) {
     return;
   }
@@ -1834,6 +1918,10 @@ void StuckRecoverySupervisorNode::step_probe()
 
 void StuckRecoverySupervisorNode::step_recovery()
 {
+  if (always_) {
+    step_always();
+    return;
+  }
   const auto now = this->now();
 
   // --- abort conditions, checked before anything else -----------------------
@@ -2458,9 +2546,22 @@ void StuckRecoverySupervisorNode::relay_recovery_trajectory()
   // Single publisher on the topic scenario_selector reads.  In RECOVERY that is the current
   // segment of the adopted plan -- cut here, not by freespace, see update_adopted_segment() --
   // and in TRANSIT the reference path.
+  // [RECOVERY-ALWAYS 2026-12-10] At the goal: stand still until the route says ARRIVED.  The
+  // arrival check wants a full second without motion, and a planner still nudging toward
+  // the goal never gives it one.
+  if (always_ && state_ == State::RECOVERY && goal_holding_) {
+    publish_hold_trajectory();
+    return;
+  }
   autoware_planning_msgs::msg::Trajectory traj;
+  // [RECOVERY-ALWAYS 2026-12-10] On a clear path the path itself is driven, with the same
+  // direction and containment checks TRANSIT uses.
+  const bool on_reference =
+    always_ && state_ == State::RECOVERY && following_reference_ && frenet_trajectory_.has_value();
   if (state_ == State::TRANSIT) {
     traj = build_transit_trajectory();
+  } else if (on_reference) {
+    traj = frenet_trajectory_ ? *frenet_trajectory_ : autoware_planning_msgs::msg::Trajectory{};
   } else if (state_ == State::RECOVERY && freespace_trajectory_) {
     traj = *freespace_trajectory_;
   } else if (state_ != State::RECOVERY) {
@@ -2475,7 +2576,7 @@ void StuckRecoverySupervisorNode::relay_recovery_trajectory()
     return;
   }
 
-  if (state_ == State::TRANSIT) {
+  if (state_ == State::TRANSIT || on_reference) {
     // TRANSIT drives the reference path, never a manoeuvre, so it keeps the strict direction
     // rule.
     //
@@ -2485,7 +2586,9 @@ void StuckRecoverySupervisorNode::relay_recovery_trajectory()
     // Driving the part verified free and stopping before the rest is what should happen.
     size_t first_bad = 0;
     const bool direction_ok = plan_follows_mission_direction(traj);
-    const bool road_ok = direction_ok && plan_stays_inside_road(traj, &first_bad);
+    // The frenet path was chosen against the lanelet walls already, and its d = 0 is lane
+    // driving's own path, trusted even where it runs close to the edge.
+    const bool road_ok = direction_ok && (on_reference || plan_stays_inside_road(traj, &first_bad));
     if (direction_ok && !road_ok && first_bad >= 2) {
       RCLCPP_INFO_THROTTLE(
         get_logger(), *get_clock(), 2000,
@@ -2518,6 +2621,7 @@ void StuckRecoverySupervisorNode::relay_recovery_trajectory()
 
   record_footprint_debug(traj);
   clamp_recovery_speed(traj);
+  apply_reference_velocity_cap(traj);
 
   // Overspeed governor.  clamp_recovery_speed() only bounds what is asked for; the velocity
   // smoother re-plans from the robot's own speed once it deviates by more than
@@ -2529,7 +2633,7 @@ void StuckRecoverySupervisorNode::relay_recovery_trajectory()
   {
     const double measured = velocity_ ? velocity_->longitudinal_velocity
                                       : (odom_ ? odom_->twist.twist.linear.x : 0.0);
-    const double limit = preset().speed_limit_mps;
+    const double limit = speed_limit();
     if (std::abs(measured) > limit * param_.recovery_overspeed_ratio) {
       if (!overspeed_braking_) {
         RCLCPP_WARN(
@@ -2550,7 +2654,10 @@ void StuckRecoverySupervisorNode::relay_recovery_trajectory()
   // Emergency brake.  While this scenario drives, the motion_velocity_planner stop modules
   // are bypassed entirely, so nothing else in planning is watching.  This is the ONE place
   // recovery stops the robot mid-plan.
-  if (aeb_brake(traj)) {
+  aeb_points_only_ = on_reference;
+  const bool aeb = aeb_brake(traj);
+  aeb_points_only_ = false;
+  if (aeb) {
     // Zero the velocities but keep the geometry, so the controller still has a reference
     // to hold position against rather than losing its trajectory entirely.
     for (auto & point : traj.points) {
@@ -2630,7 +2737,7 @@ void StuckRecoverySupervisorNode::clamp_recovery_speed(
 {
   // Magnitude only: the sign carries the direction of travel and must survive, or the
   // MPC would read a reverse segment as a forward one.
-  const auto limit = static_cast<float>(preset().speed_limit_mps);
+  const auto limit = static_cast<float>(speed_limit());
   for (auto & point : traj.points) {
     point.longitudinal_velocity_mps =
       std::copysign(std::min(std::abs(point.longitudinal_velocity_mps), limit),
@@ -2728,9 +2835,10 @@ std::optional<double> StuckRecoverySupervisorNode::heading_error_to_reference() 
   return autoware_utils::normalize_radian(tf2::getYaw(odom_->pose.pose.orientation) - ref_yaw);
 }
 
-autoware_planning_msgs::msg::Trajectory StuckRecoverySupervisorNode::build_transit_trajectory()
-  const
+autoware_planning_msgs::msg::Trajectory StuckRecoverySupervisorNode::build_transit_trajectory(
+  const double lookahead_m) const
 {
+  const double lookahead = lookahead_m > 0.0 ? lookahead_m : param_.transit_lookahead_m;
   autoware_planning_msgs::msg::Trajectory traj;
   traj.header.frame_id = "map";
   traj.header.stamp = this->now();
@@ -2803,7 +2911,7 @@ autoware_planning_msgs::msg::Trajectory StuckRecoverySupervisorNode::build_trans
     autoware_planning_msgs::msg::TrajectoryPoint point;
     point.pose = pose;
     point.longitudinal_velocity_mps =
-      static_cast<float>(sign * preset().speed_limit_mps);
+      static_cast<float>(sign * speed_limit());
     traj.points.push_back(point);
   };
 
@@ -2846,7 +2954,7 @@ autoware_planning_msgs::msg::Trajectory StuckRecoverySupervisorNode::build_trans
     if (i > start_idx) {
       arc += distance2d(reference_path_[i - 1], reference_path_[i]);
     }
-    if (arc > param_.transit_lookahead_m) {
+    if (arc > lookahead) {
       break;
     }
     push(reference_pose_at(i));
@@ -3881,6 +3989,12 @@ void StuckRecoverySupervisorNode::update_adopted_segment()
 std::pair<size_t, size_t> StuckRecoverySupervisorNode::footprint_blocked_count(
   const geometry_msgs::msg::Pose & pose, double margin, int threshold) const
 {
+  // [RECOVERY-ALWAYS 2026-12-10] While the frenet path is driven, the brake looks at obstacles
+  // only: the lanelet edge is the path's business (the shift was chosen inside it, and the
+  // path itself is lane driving's), not a reason to stop.
+  if (aeb_points_only_ && points_grid_is_fresh()) {
+    return footprint_blocked_count_in(*points_grid_, pose, margin, threshold, false);
+  }
   // footprint_is_free_with_margin(), counting instead of stopping at the first hit: how many
   // footprint samples sit on cells at or above threshold (or off the grid), out of how many.
   // Same sampling, so 0 blocked means exactly "free" there.
@@ -5032,6 +5146,966 @@ void StuckRecoverySupervisorNode::on_force_recovery(
   RCLCPP_WARN(
     get_logger(), "ForceRecovery(enable=%s, reason='%s') -> %s", request->enable ? "true" : "false",
     request->reason.c_str(), response->message.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// [RECOVERY-ALWAYS 2026-12-10] Mode "always": recovery drives the whole mission
+// ---------------------------------------------------------------------------
+//
+// There is no stuck detection and no hand-back.  Whenever the robot is autonomous with a route
+// set, the supervisor holds RECOVERY: the freespace planner replans continuously towards a goal
+// that rolls along lane driving's own path (behavior_path + behavior_velocity, so the avoidance
+// shift is the reference), the plan is capped by that path's velocities (so the stop points of
+// the map modules -- road_crossing, common_crossing, stop lines -- still stop the robot where
+// they would have), and the internal AEB is the obstacle brake.  Lane driving keeps planning in
+// the background (behavior_path_planner run_in_recovery_scenario) but is never selected.
+
+bool StuckRecoverySupervisorNode::may_drive_always() const
+{
+  return odom_ && route_ && route_state_ &&
+         route_state_->state == autoware_adapi_v1_msgs::msg::RouteState::SET &&
+         is_operational() && emergency_code_ == 0 && !turn_in_place_holding_;
+}
+
+double StuckRecoverySupervisorNode::speed_limit() const
+{
+  if (!always_) {
+    return preset().speed_limit_mps;
+  }
+  // Every preset drives at the always speed (narrow included, 2026-12-10 user), except the ones
+  // listed in always.keep_preset_speed (crossing), which keep their own, lower limit.
+  const auto & keep = param_.always_keep_preset_speed;
+  const bool keep_own = std::find(keep.begin(), keep.end(), preset().name) != keep.end();
+  return keep_own ? std::min(param_.always_speed_limit_mps, preset().speed_limit_mps)
+                  : param_.always_speed_limit_mps;
+}
+
+void StuckRecoverySupervisorNode::enter_always(const std::string & why)
+{
+  const auto now = this->now();
+  goal_holding_ = false;
+  ++episode_id_;
+  episode_since_ = now;
+  episode_stop_source_ = StuckDiagnosis::SOURCE_NONE;
+  attempts_ = 1;
+  progress_since_entry_m_ = 0.0;
+  entry_pose_ = odom_->pose.pose;
+  furthest_pose_ = odom_->pose.pose;
+  ground_given_m_ = 0.0;
+  // The crossing fence exists to hand a crossing back to lane driving; here the crossing
+  // modules' stop points reach the plan through the reference velocity instead.
+  fence_.clear();
+  fence_zone_crossings_.clear();
+  fence_hit_.reset();
+  fence_stop_pose_.reset();
+  select_preset_for_episode();
+  preset_checked_at_ = now;
+  if (!refresh_reference_from_behavior_path()) {
+    capture_reference_path();
+    reference_velocity_.clear();
+    always_reference_from_path_ = false;
+  }
+  recovery_completed_ = false;
+  escape_goal_.reset();
+  goal_candidates_.clear();
+  goal_index_ = 0;
+  clear_since_ = now;
+  last_valid_plan_ = now;
+  spent_since_ = now;
+  goal_reselected_at_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  transition(State::RECOVERY, why);
+}
+
+bool StuckRecoverySupervisorNode::refresh_reference_from_behavior_path()
+{
+  if (
+    !behavior_path_ || behavior_path_->points.size() < 2 ||
+    (this->now() - behavior_path_at_).seconds() > param_.always_behavior_path_timeout_sec) {
+    return false;
+  }
+  // Resampled to the centerline's spacing, so the goal search and the arc measures see the same
+  // density whichever source the reference came from.  The velocity between two path points is
+  // the lower of the two: a stop point must never be smeared forward into the segment after it.
+  //
+  // [RECOVERY-ALWAYS 2026-12-10] Smoothed, not linear: the path's points are 2 m apart, so a
+  // tight U-turn was a polyline whose corners -- and, with each point's yaw held from the start
+  // of its segment, the frenet normals -- jumped by 20-45 deg within 0.1 m (bag uturn_wide2).
+  // The robot could not follow that, fell > shift range off it, and the drive flipped between
+  // frenet and A* plans starting 20 deg off its heading.  A centripetal Catmull-Rom spline runs
+  // through the same points without overshoot; the yaw is its tangent.
+  constexpr double kStep = 0.25;
+  constexpr double kFine = 0.05;
+  const auto & raw = behavior_path_->points;
+  std::vector<size_t> keep;    // points without duplicates
+  std::vector<double> keep_v;  // lowest speed among each kept point and its duplicates
+  for (size_t i = 0; i < raw.size(); ++i) {
+    const double v = std::abs(raw[i].longitudinal_velocity_mps);
+    if (keep.empty() || distance2d(raw[keep.back()].pose, raw[i].pose) > 0.05) {
+      keep.push_back(i);
+      keep_v.push_back(v);
+    } else {
+      keep_v.back() = std::min(keep_v.back(), v);
+    }
+  }
+  if (keep.size() < 2) {
+    return false;
+  }
+  struct P3
+  {
+    double x, y, z;
+  };
+  const auto at = [&](const long j) -> P3 {
+    // Ends extended straight, so the first and last segments have neighbours.
+    const long n = static_cast<long>(keep.size());
+    if (j < 0) {
+      const auto & a = raw[keep[0]].pose.position;
+      const auto & b = raw[keep[1]].pose.position;
+      return {2 * a.x - b.x, 2 * a.y - b.y, a.z};
+    }
+    if (j >= n) {
+      const auto & a = raw[keep[n - 1]].pose.position;
+      const auto & b = raw[keep[n - 2]].pose.position;
+      return {2 * a.x - b.x, 2 * a.y - b.y, a.z};
+    }
+    const auto & p = raw[keep[j]].pose.position;
+    return {p.x, p.y, p.z};
+  };
+  // Fine samples of the spline: position, the raw segment they belong to.
+  std::vector<P3> fine;
+  std::vector<size_t> fine_seg;
+  for (size_t i = 0; i + 1 < keep.size(); ++i) {
+    const P3 p0 = at(static_cast<long>(i) - 1);
+    const P3 p1 = at(static_cast<long>(i));
+    const P3 p2 = at(static_cast<long>(i) + 1);
+    const P3 p3 = at(static_cast<long>(i) + 2);
+    const auto knot = [](const P3 & a, const P3 & b) {
+      return std::max(1e-3, std::sqrt(std::hypot(b.x - a.x, b.y - a.y)));  // centripetal
+    };
+    const double t0 = 0.0;
+    const double t1 = t0 + knot(p0, p1);
+    const double t2 = t1 + knot(p1, p2);
+    const double t3 = t2 + knot(p2, p3);
+    const auto lerp = [](const P3 & a, const P3 & b, const double ta, const double tb,
+                         const double t) {
+      const double u = (t - ta) / (tb - ta);
+      return P3{a.x + u * (b.x - a.x), a.y + u * (b.y - a.y), a.z + u * (b.z - a.z)};
+    };
+    const double len = std::hypot(p2.x - p1.x, p2.y - p1.y);
+    const int n = std::max(1, static_cast<int>(std::ceil(len / kFine)));
+    for (int k = 0; k < n; ++k) {
+      const double t = t1 + (t2 - t1) * static_cast<double>(k) / n;
+      const P3 a1 = lerp(p0, p1, t0, t1, t);
+      const P3 a2 = lerp(p1, p2, t1, t2, t);
+      const P3 a3 = lerp(p2, p3, t2, t3, t);
+      const P3 b1 = lerp(a1, a2, t0, t2, t);
+      const P3 b2 = lerp(a2, a3, t1, t3, t);
+      P3 c = lerp(b1, b2, t1, t2, t);
+      c.z = p1.z + (p2.z - p1.z) * static_cast<double>(k) / n;
+      fine.push_back(c);
+      fine_seg.push_back(i);
+    }
+  }
+  fine.push_back(at(static_cast<long>(keep.size()) - 1));
+  fine_seg.push_back(keep.size() - 1);
+
+  std::vector<geometry_msgs::msg::Pose> poses;
+  std::vector<double> vels;
+  double since = kStep;  // emit the first fine sample
+  for (size_t k = 0; k < fine.size(); ++k) {
+    if (k > 0) {
+      since += std::hypot(fine[k].x - fine[k - 1].x, fine[k].y - fine[k - 1].y);
+    }
+    const bool last = k + 1 == fine.size();
+    if (since < kStep - 1e-6 && !last) {
+      continue;
+    }
+    since = 0.0;
+    // Tangent from the neighbouring fine samples; the path's own direction convention is kept
+    // (a reverse path's yaw may face against travel).
+    const auto & a = fine[k == 0 ? 0 : k - 1];
+    const auto & b = fine[last ? k : k + 1];
+    double yaw = std::atan2(b.y - a.y, b.x - a.x);
+    const size_t seg = fine_seg[k];  // index into keep
+    const auto & src = raw[keep[seg]];
+    const double raw_yaw = tf2::getYaw(src.pose.orientation);
+    if (std::abs(autoware_utils::normalize_radian(yaw - raw_yaw)) > M_PI_2) {
+      yaw = autoware_utils::normalize_radian(yaw + M_PI);
+    }
+    geometry_msgs::msg::Pose p = src.pose;
+    p.position.x = fine[k].x;
+    p.position.y = fine[k].y;
+    p.position.z = fine[k].z;
+    p.orientation.x = 0.0;
+    p.orientation.y = 0.0;
+    p.orientation.z = std::sin(yaw * 0.5);
+    p.orientation.w = std::cos(yaw * 0.5);
+    poses.push_back(p);
+    const size_t nxt = std::min(seg + 1, keep.size() - 1);
+    const bool on_point = distance2d(p, src.pose) < 1e-3;
+    vels.push_back(
+      last ? keep_v.back() : (on_point ? keep_v[seg] : std::min(keep_v[seg], keep_v[nxt])));
+  }
+  reference_path_ = std::move(poses);
+  reference_velocity_ = std::move(vels);
+  always_reference_from_path_ = true;
+  return true;
+}
+
+void StuckRecoverySupervisorNode::reselect_preset_while_driving()
+{
+  const auto now = this->now();
+  if ((now - preset_checked_at_).seconds() < param_.always_preset_reselect_sec) {
+    return;
+  }
+  preset_checked_at_ = now;
+  if (presets_.size() < 2) {
+    return;
+  }
+  const size_t before = active_preset_;
+  // select_preset_for_episode() logs at INFO; only ask it when the lanelet under the robot
+  // changed.
+  static lanelet::Id last_lanelet = lanelet::InvalId;
+  lanelet::ConstLanelet ego_lanelet;
+  if (!find_ego_route_lanelet(&ego_lanelet) || ego_lanelet.id() == last_lanelet) {
+    return;
+  }
+  last_lanelet = ego_lanelet.id();
+  select_preset_for_episode();
+  if (active_preset_ == before) {
+    return;
+  }
+  RCLCPP_INFO(
+    get_logger(), "[always] preset \"%s\" -> \"%s\" on lanelet %ld; replanning on its instance",
+    presets_.at(before).name.c_str(), preset().name.c_str(), static_cast<long>(last_lanelet));
+  // The other instance has no goal yet: forget ours so it is published to the new one.
+  freespace_full_trajectory_.reset();
+  full_plan_verdict_.reset();
+  escape_goal_.reset();
+  goal_candidates_.clear();
+  goal_index_ = 0;
+}
+
+void StuckRecoverySupervisorNode::place_rolling_goal()
+{
+  if (!odom_ || reference_path_.size() < 2) {
+    return;
+  }
+  const auto & ego = odom_->pose.pose;
+  const auto nearest = find_nearest_index(reference_path_, ego);
+  if (!nearest) {
+    return;
+  }
+  const bool grid_ok = costmap_is_fresh();
+  const auto now = this->now();
+
+  // Is the goal in hand still good?
+  bool need = !escape_goal_ || !goal_is_ahead(*escape_goal_) ||
+              distance2d(ego, *escape_goal_) < param_.always_goal_replace_within_m;
+  bool blocked = false;
+  if (!need && grid_ok && !footprint_is_free(*escape_goal_)) {
+    need = blocked = true;
+  }
+  if (!need) {
+    // The reference moved under it (an avoidance shift appeared or went away).
+    const auto on_ref = find_nearest_index(reference_path_, *escape_goal_);
+    if (on_ref && distance2d(reference_path_[*on_ref], *escape_goal_) > 0.5) {
+      need = true;
+    }
+  }
+  if (!need) {
+    return;
+  }
+  if (!blocked && (now - goal_reselected_at_).seconds() < 0.5) {
+    return;  // at most two goals a second: each one resets the freespace search
+  }
+
+  std::optional<geometry_msgs::msg::Pose> goal;
+  // The mission goal, once it is within reach, is the goal.
+  if (
+    route_ && distance2d(ego, route_->goal_pose) <= param_.always_goal_ahead_m + 0.5 &&
+    goal_is_ahead(route_->goal_pose)) {
+    goal = route_->goal_pose;
+  } else {
+    // Arc lengths from the robot's projection on the reference.
+    std::vector<double> arc(reference_path_.size(), 0.0);
+    for (size_t i = *nearest + 1; i < reference_path_.size(); ++i) {
+      arc[i] = arc[i - 1] + distance2d(reference_path_[i - 1], reference_path_[i]);
+    }
+    const auto fits = [&](size_t i) {
+      const auto & p = reference_path_[i];
+      if (!grid_ok) {
+        return true;  // no grid yet: aim and let the brake judge
+      }
+      return pose_is_on_grid(p) &&
+             footprint_is_free_with_margin(p, preset().goal_shape_margin_m, param_.occupancy_threshold);
+    };
+    size_t target = reference_path_.size() - 1;
+    for (size_t i = *nearest; i < reference_path_.size(); ++i) {
+      if (arc[i] >= param_.always_goal_ahead_m) {
+        target = i;
+        break;
+      }
+    }
+    // Further first (up to 3 m beyond), then nearer (down to goal_min_ahead_m).
+    for (size_t i = target; i < reference_path_.size() && arc[i] <= arc[target] + 3.0; ++i) {
+      if (fits(i)) {
+        goal = reference_path_[i];
+        break;
+      }
+    }
+    if (!goal) {
+      for (size_t i = target; i > *nearest && arc[i] >= param_.always_goal_min_ahead_m; --i) {
+        if (fits(i)) {
+          goal = reference_path_[i];
+          break;
+        }
+      }
+    }
+  }
+  goal_reselected_at_ = now;
+  if (!goal) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 2000,
+      "[always] no free pose on the path between %.1f and %.1f m ahead -- keeping the current goal",
+      param_.always_goal_min_ahead_m, param_.always_goal_ahead_m + 3.0);
+    return;
+  }
+  goal_candidates_ = {*goal};
+  goal_index_ = 0;
+  if (publish_current_goal()) {
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 2000, "[always] rolling goal at (%.2f, %.2f)%s",
+      escape_goal_->position.x, escape_goal_->position.y, blocked ? " (the old one is blocked)" : "");
+    last_valid_plan_ = now;
+  }
+}
+
+void StuckRecoverySupervisorNode::apply_reference_velocity_cap(
+  autoware_planning_msgs::msg::Trajectory & traj) const
+{
+  if (
+    !always_ || !param_.always_use_reference_velocity || !always_reference_from_path_ ||
+    reference_velocity_.size() != reference_path_.size() || reference_path_.empty()) {
+    return;
+  }
+  // Each plan point takes the velocity of the path point nearest to it.  Once a zero is met,
+  // everything after it is zero too: the plan never runs through a stop the path holds.
+  bool stopped = false;
+  for (size_t i = 0; i < traj.points.size(); ++i) {
+    auto & pt = traj.points[i];
+    if (stopped) {
+      pt.longitudinal_velocity_mps = 0.0f;
+      continue;
+    }
+    const auto k = find_nearest_index(reference_path_, pt.pose);
+    if (!k || distance2d(reference_path_[*k], pt.pose) > 3.0) {
+      continue;  // far from the path (a wide detour): nothing on the path applies here
+    }
+    const auto cap = static_cast<float>(reference_velocity_[*k]);
+    if (cap < 1e-3f && i > 0) {
+      stopped = true;
+      pt.longitudinal_velocity_mps = 0.0f;
+      continue;
+    }
+    pt.longitudinal_velocity_mps =
+      std::copysign(std::min(std::abs(pt.longitudinal_velocity_mps), cap), pt.longitudinal_velocity_mps);
+  }
+}
+
+void StuckRecoverySupervisorNode::update_reference_following()
+{
+  // [RECOVERY-ALWAYS 2026-12-10] Frenet lateral sampler.  Candidates are the reference path
+  // shifted sideways: a quintic d(s) from where the robot is (offset d0, slope d0') to a target
+  // offset over a transition length, then held.  d = 0 is the path itself.  Every candidate's
+  // footprint is checked against the costmap; the cheapest one that is free over the whole
+  // horizon is driven.  When none is, the one that gets furthest is driven up to a stop point
+  // short of what blocks it -- a stop the velocity smoother plans smoothly, where the internal
+  // AEB only knows on/off.  A* (the freespace instances, still replanning in the background)
+  // takes over only when the robot is boxed in for always.frenet.astar_after_sec, or is too
+  // far off the path for a shift to reach it.
+  const auto now = this->now();
+  const auto set = [&](const bool on, const std::string & why) {
+    if (on != following_reference_) {
+      RCLCPP_INFO(
+        get_logger(), "[always] %s (%s)", on ? "driving the frenet path" : "driving the A* plan",
+        why.c_str());
+    }
+    following_reference_ = on;
+  };
+  const auto give_up = [&](const std::string & why) {
+    frenet_trajectory_.reset();
+    frenet_side_ = 0;
+    reference_clear_since_.reset();
+    set(false, why);
+  };
+  if (
+    !param_.always_reference_follow || !odom_ || reference_path_.size() < 2 ||
+    !costmap_is_fresh() || !points_grid_is_fresh() || mission_is_reverse()) {
+    give_up("no path, no costmap, or a reverse mission");
+    return;
+  }
+  const auto nearest = find_nearest_index(reference_path_, odom_->pose.pose);
+  if (!nearest) {
+    give_up("robot not near the path");
+    return;
+  }
+  const auto & base = reference_path_[*nearest];
+  const double base_yaw = tf2::getYaw(base.orientation);
+  const double dx = odom_->pose.pose.position.x - base.position.x;
+  const double dy = odom_->pose.pose.position.y - base.position.y;
+  const double d0 = -std::sin(base_yaw) * dx + std::cos(base_yaw) * dy;  // left positive
+  const double heading = autoware_utils::normalize_radian(
+    tf2::getYaw(odom_->pose.pose.orientation) - base_yaw);
+  if (
+    std::abs(d0) > param_.always_frenet_max_offset_m + 0.3 ||
+    std::abs(heading) > param_.always_frenet_max_heading_rad) {
+    give_up("robot is too far off the path for a shift");
+    return;
+  }
+  const double dd0 = std::tan(heading);
+
+  // Reference from the robot forward, with arc lengths.
+  std::vector<size_t> idx;
+  std::vector<double> arc;
+  {
+    double acc = 0.0;
+    for (size_t i = *nearest; i < reference_path_.size(); ++i) {
+      if (i > *nearest) {
+        acc += distance2d(reference_path_[i - 1], reference_path_[i]);
+      }
+      if (acc > param_.always_reference_lookahead_m) {
+        break;
+      }
+      idx.push_back(i);
+      arc.push_back(acc);
+    }
+  }
+  if (idx.size() < 3) {
+    give_up("path too short");
+    return;
+  }
+  const double horizon = arc.back();
+
+  struct Candidate
+  {
+    double target{0.0};
+    double length{0.0};
+    std::vector<geometry_msgs::msg::Pose> poses;
+    std::vector<double> s;
+    double free_until{0.0};  // arc length at which the footprint first meets an obstacle
+    bool fully_free{false};
+    bool wall_ok{true};      // stays inside the lanelet walls (always true for d = 0)
+    double cost{0.0};
+  };
+
+  // Sharper shifts the slower the robot goes: lateral acceleration kappa v^2, capped by what the
+  // steering can do at all.  At a standstill that lets the robot pull out round something it
+  // stopped close behind.
+  const double speed_now = std::abs(
+    velocity_ ? velocity_->longitudinal_velocity : odom_->twist.twist.linear.x);
+  const double max_curvature = std::min(
+    param_.always_frenet_max_curvature,
+    param_.always_frenet_max_lateral_accel / std::max(0.3 * 0.3, speed_now * speed_now));
+  const auto build = [&](const double target, const double length, Candidate & c) {
+    c.target = target;
+    c.length = length;
+    const double T = length;
+    const double D = target - d0;
+    const double c3 = (20.0 * D - 12.0 * dd0 * T) / (2.0 * T * T * T);
+    const double c4 = (-30.0 * D + 16.0 * dd0 * T) / (2.0 * T * T * T * T);
+    const double c5 = (12.0 * D - 6.0 * dd0 * T) / (2.0 * T * T * T * T * T);
+    double max_curv = 0.0;
+    for (size_t k = 0; k < idx.size(); ++k) {
+      const double sk = arc[k];
+      double d = target;
+      double dd = 0.0;
+      if (sk < T) {
+        const double x = sk;
+        d = d0 + dd0 * x + c3 * x * x * x + c4 * x * x * x * x + c5 * x * x * x * x * x;
+        dd = dd0 + 3.0 * c3 * x * x + 4.0 * c4 * x * x * x + 5.0 * c5 * x * x * x * x;
+        const double ddd = 6.0 * c3 * x + 12.0 * c4 * x * x + 20.0 * c5 * x * x * x;
+        max_curv = std::max(max_curv, std::abs(ddd));
+      }
+      const auto & r = reference_path_[idx[k]];
+      const double ry = tf2::getYaw(r.orientation);
+      geometry_msgs::msg::Pose p = r;
+      p.position.x = r.position.x - std::sin(ry) * d;
+      p.position.y = r.position.y + std::cos(ry) * d;
+      const double yaw = ry + std::atan(dd);
+      p.orientation.x = 0.0;
+      p.orientation.y = 0.0;
+      p.orientation.z = std::sin(yaw * 0.5);
+      p.orientation.w = std::cos(yaw * 0.5);
+      c.poses.push_back(p);
+      c.s.push_back(sk);
+    }
+    return max_curv <= max_curvature;
+  };
+
+  // The costmap is a window around the robot; a pose whose footprint leaves it is not
+  // blocked, it is unseen.
+  const auto inside_grid = [&](const geometry_msgs::msg::Pose & p) {
+    const double reach = std::max(base_to_front_m_, base_to_rear_m_) + vehicle_width_m_ + 0.5;
+    const double x0 = grid_->info.origin.position.x;
+    const double y0 = grid_->info.origin.position.y;
+    const double w = grid_->info.width * grid_->info.resolution;
+    const double h = grid_->info.height * grid_->info.resolution;
+    return p.position.x - reach >= x0 && p.position.x + reach <= x0 + w &&
+           p.position.y - reach >= y0 && p.position.y + reach <= y0 + h;
+  };
+  // Perception objects near the path, as whole shapes (box, cylinder, polygon) in the map
+  // frame.  Fresh ones only: an object list older than the costmap timeout is ignored.
+  struct ObjShape
+  {
+    double cx, cy, c, s;  // centre, cos/sin of yaw
+    double hl, hw;        // half length/width (box)
+    double r;             // radius (cylinder), < 0 otherwise
+    std::vector<std::pair<double, double>> poly;  // footprint polygon in the object frame
+  };
+  std::vector<ObjShape> objs;
+  if (
+    objects_ && (now - objects_at_).seconds() <= param_.costmap_timeout_sec &&
+    (objects_->header.frame_id == "map" || objects_->header.frame_id.empty())) {
+    for (const auto & o : objects_->objects) {
+      const auto & op = o.kinematics.initial_pose_with_covariance.pose;
+      if (std::hypot(op.position.x - odom_->pose.pose.position.x,
+                     op.position.y - odom_->pose.pose.position.y) >
+          param_.always_reference_lookahead_m + 5.0) {
+        continue;
+      }
+      ObjShape sh;
+      const double yaw = tf2::getYaw(op.orientation);
+      sh.cx = op.position.x;
+      sh.cy = op.position.y;
+      sh.c = std::cos(yaw);
+      sh.s = std::sin(yaw);
+      sh.hl = o.shape.dimensions.x * 0.5;
+      sh.hw = o.shape.dimensions.y * 0.5;
+      sh.r = -1.0;
+      if (o.shape.type == autoware_perception_msgs::msg::Shape::CYLINDER) {
+        sh.r = o.shape.dimensions.x * 0.5;
+      } else if (o.shape.type == autoware_perception_msgs::msg::Shape::POLYGON) {
+        for (const auto & q : o.shape.footprint.points) {
+          sh.poly.emplace_back(q.x, q.y);
+        }
+        if (sh.poly.size() < 3) {
+          continue;
+        }
+      }
+      objs.push_back(std::move(sh));
+    }
+  }
+  const auto point_in_object = [&](const double x, const double y) {
+    for (const auto & o : objs) {
+      const double dx = x - o.cx;
+      const double dy = y - o.cy;
+      if (o.r > 0.0) {
+        if (dx * dx + dy * dy <= o.r * o.r) {
+          return true;
+        }
+        continue;
+      }
+      const double lx = o.c * dx + o.s * dy;
+      const double ly = -o.s * dx + o.c * dy;
+      if (o.poly.empty()) {
+        if (std::abs(lx) <= o.hl && std::abs(ly) <= o.hw) {
+          return true;
+        }
+        continue;
+      }
+      bool in = false;
+      for (size_t i = 0, j = o.poly.size() - 1; i < o.poly.size(); j = i++) {
+        const auto & a = o.poly[i];
+        const auto & b = o.poly[j];
+        if ((a.second > ly) != (b.second > ly) &&
+            lx < (b.first - a.first) * (ly - a.second) / (b.second - a.second) + a.first) {
+          in = !in;
+        }
+      }
+      if (in) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Two kinds of occupied cell.  An OBSTACLE (points grid) is something to stop for; it sets
+  // how far a candidate is free.  A WALL (occupied in the combined grid, not in the points
+  // grid: the lanelet edge painted from the map) only rules a shift out -- it never makes the
+  // robot slow down or stop.  The d = 0 candidates are lane driving's own path and are
+  // trusted against walls even where that path runs close to the edge.
+  const auto footprint_hits = [&](
+                                const geometry_msgs::msg::Pose & p, const double margin,
+                                const bool walls) {
+    const auto & g = walls ? *grid_ : *points_grid_;
+    const double res = g.info.resolution;
+    const double yaw = tf2::getYaw(p.orientation);
+    const double cy = std::cos(yaw);
+    const double sy = std::sin(yaw);
+    const double hw = vehicle_width_m_ * 0.5 + margin;
+    const double front = base_to_front_m_ + margin;
+    const double rear = base_to_rear_m_ + margin;
+    const double st = std::max(res, 0.05);
+    const auto cell = [&](const nav_msgs::msg::OccupancyGrid & gr, double x, double y) -> int {
+      const double r = gr.info.resolution;
+      const int col = static_cast<int>(std::floor((x - gr.info.origin.position.x) / r));
+      const int row = static_cast<int>(std::floor((y - gr.info.origin.position.y) / r));
+      if (
+        col < 0 || row < 0 || col >= static_cast<int>(gr.info.width) ||
+        row >= static_cast<int>(gr.info.height)) {
+        return -1;
+      }
+      return gr.data[static_cast<size_t>(row) * gr.info.width + static_cast<size_t>(col)];
+    };
+    for (double lon = -rear; lon <= front + 1e-6; lon += st) {
+      for (double lat = -hw; lat <= hw + 1e-6; lat += st) {
+        const double x = p.position.x + cy * lon - sy * lat;
+        const double y = p.position.y + sy * lon + cy * lat;
+        if (!walls && !objs.empty() && point_in_object(x, y)) {
+          return true;  // inside a perceived object's whole shape
+        }
+        const int v = cell(g, x, y);
+        if (v < param_.occupancy_threshold) {
+          continue;  // free or unknown
+        }
+        if (!walls) {
+          return true;
+        }
+        if (point_in_object(x, y)) {
+          continue;  // an object painted into the combined grid is an obstacle, not a wall
+        }
+        // A wall is occupied in the combined grid and NOT an obstacle.
+        if (cell(*points_grid_, x, y) < param_.occupancy_threshold) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const auto check = [&](Candidate & c, const double margin) {
+    c.free_until = horizon;
+    c.fully_free = true;
+    c.wall_ok = true;
+    const bool trusted = std::abs(c.target) < 1e-6;
+    double last_checked = -1.0;
+    for (size_t k = 0; k < c.poses.size(); ++k) {
+      if (c.s[k] < 0.3) {
+        continue;  // the ground the robot already stands on
+      }
+      // The footprint is 1.3 m long: every 0.5 m covers the path without gaps.
+      if (k + 1 < c.poses.size() && c.s[k] - last_checked < 0.5) {
+        continue;
+      }
+      last_checked = c.s[k];
+      // Beyond the costmap window the points and walls are unseen (judged again as the window
+      // moves along), but perceived objects are not: a car 9 m ahead must count while the
+      // side to pass it on is still being chosen.
+      const bool in_grid = inside_grid(c.poses[k]);
+      if (!in_grid && objs.empty()) {
+        return;
+      }
+      if (c.fully_free && footprint_hits(c.poses[k], margin, false)) {
+        c.free_until = c.s[k];
+        c.fully_free = false;
+      }
+      if (!in_grid) {
+        if (!c.fully_free) {
+          return;
+        }
+        continue;
+      }
+      if (!trusted && c.s[k] <= c.free_until &&
+          footprint_hits(c.poses[k], param_.always_frenet_wall_margin_m, true)) {
+        c.wall_ok = false;
+        return;
+      }
+      if (!c.fully_free) {
+        return;
+      }
+    }
+  };
+
+  const auto side_of = [](const double t) { return t > 0.05 ? 1 : (t < -0.05 ? -1 : 0); };
+  // How far the path itself (d = 0, straight from the robot) is free: decides whether an
+  // obstacle is close enough to commit to a side for.
+  bool commit_ok = false;
+  {
+    // The gentlest way back to the path that the curvature limit allows.
+    for (auto it = param_.always_frenet_lengths_m.rbegin(); it != param_.always_frenet_lengths_m.rend(); ++it) {
+      Candidate probe;
+      if (*it < 0.5 || !build(0.0, std::min(*it, std::max(horizon, 0.5)), probe)) {
+        continue;
+      }
+      check(probe, param_.always_frenet_margin_m);
+      commit_ok = !probe.fully_free && probe.free_until <= param_.always_frenet_commit_dist_m;
+      break;
+    }
+  }
+  if (!commit_ok && frenet_side_ != 0 && std::abs(d0) < 0.15) {
+    frenet_side_ = 0;  // nothing close on the path and back on it: no side to keep
+  }
+  std::vector<Candidate> candidates;
+  const double step = std::max(0.05, param_.always_frenet_offset_step_m);
+  const int n_side = static_cast<int>(std::round(param_.always_frenet_max_offset_m / step));
+  for (int j = -n_side; j <= n_side; ++j) {
+    const double target = j * step;
+    for (const double length : param_.always_frenet_lengths_m) {
+      if (length < 0.5) {
+        continue;
+      }
+      Candidate c;
+      if (!build(target, std::min(length, std::max(horizon, 0.5)), c)) {
+        continue;
+      }
+      check(c, param_.always_frenet_margin_m);
+      c.cost = param_.always_frenet_w_offset * std::abs(target) +
+               param_.always_frenet_w_change * std::abs(target - frenet_target_d_) +
+               param_.always_frenet_w_length / length;
+      // Committed to passing on one side: the other side costs extra, so a costmap that
+      // flickers between "left a bit better" and "right a bit better" cannot swing the robot
+      // left-right-left until it has no room left to avoid at all.
+      if (frenet_side_ != 0 && side_of(target) == -frenet_side_ && commit_ok) {
+        c.cost += param_.always_frenet_w_side_flip;
+      }
+      candidates.push_back(std::move(c));
+    }
+  }
+  // A narrow place: nothing free at the comfort margin -- judge again at the brake's own.
+  if (std::none_of(candidates.begin(), candidates.end(), [](const auto & c) {
+        return c.fully_free && c.wall_ok;
+      })) {
+    for (auto & c : candidates) {
+      check(c, preset().aeb_margin_m);
+    }
+  }
+  if (candidates.empty()) {
+    give_up("no feasible shift");
+    return;
+  }
+  const Candidate * best = nullptr;
+  for (const auto & c : candidates) {
+    if (!c.fully_free || !c.wall_ok) {
+      continue;
+    }
+    if (!best || c.cost < best->cost) {
+      best = &c;
+    }
+  }
+  // Keep the shift in hand while it is still clear (as the A* optimizer keeps its plan): a
+  // different one has to be cheaper by always.frenet.switch_margin.  Easing back toward the
+  // path on the same side is always allowed -- that is the robot finishing its avoidance.
+  if (best && std::abs(best->target - frenet_target_d_) > 1e-3) {
+    const Candidate * current = nullptr;
+    for (const auto & c : candidates) {
+      if (
+        c.fully_free && c.wall_ok && std::abs(c.target - frenet_target_d_) < 1e-3 &&
+        (!current || c.cost < current->cost)) {
+        current = &c;
+      }
+    }
+    const bool easing_back = side_of(best->target) != -side_of(frenet_target_d_) &&
+                             std::abs(best->target) < std::abs(frenet_target_d_);
+    if (current && !easing_back && best->cost + param_.always_frenet_switch_margin > current->cost) {
+      best = current;
+    }
+  }
+  const bool fully_free = best != nullptr;
+  if (!best) {
+    // Debug: why nothing gets through -- the furthest-reaching candidate per target offset.
+    std::ostringstream why;
+    why << std::fixed << std::setprecision(2);
+    for (int j = -n_side; j <= n_side; j += 2) {
+      const double t = j * step;
+      const Candidate * b = nullptr;
+      for (const auto & c : candidates) {
+        if (std::abs(c.target - t) < 1e-3 && (!b || c.free_until > b->free_until)) {
+          b = &c;
+        }
+      }
+      if (b) {
+        why << " " << t << ":" << b->free_until << (b->wall_ok ? "" : "W");
+      }
+    }
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 1000,
+      "[always] no shift is clear (horizon %.1f m, %zu objects); free_until per offset:%s",
+      horizon, objs.size(), why.str().c_str());
+    // Nothing gets through: follow whichever gets furthest, the cheapest among those.
+    for (const auto & c : candidates) {
+      if (!c.wall_ok) {
+        continue;
+      }
+      if (
+        !best || c.free_until > best->free_until + 0.25 ||
+        (std::abs(c.free_until - best->free_until) <= 0.25 && c.cost < best->cost)) {
+        best = &c;
+      }
+    }
+  }
+
+  if (!best) {
+    give_up("every shift leaves the lanelet");
+    return;
+  }
+  // Boxed in for long enough: A*.
+  const double stop_at = best->free_until - param_.always_frenet_stop_gap_m;
+  // Final approach: the path runs out at the goal.  No A* there -- it would only nudge at a
+  // goal the robot is already on.
+  const bool final_approach = horizon <= param_.always_goal_final_m && route_ &&
+                              distance2d(odom_->pose.pose, route_->goal_pose) <= param_.always_goal_final_m + 1.0;
+  if (final_approach) {
+    frenet_blocked_since_.reset();
+  }
+  // Boxed in = no shift gets through and the robot is not moving.  Judged on the robot's own
+  // motion, not on the free distance: that is sampled every 0.5 m and steps between
+  // candidates, which read as "the gap is growing" and reset the timer for ever (2026-12-10:
+  // 138 s behind a parked car, A* never asked).  Someone walking away ahead still resets it,
+  // because the robot then follows and moves.
+  if (!fully_free && speed_now < param_.always_frenet_boxed_speed_mps) {
+    if (!frenet_blocked_since_) {
+      frenet_blocked_since_ = now;
+    }
+  } else {
+    frenet_blocked_since_.reset();
+  }
+  if (
+    frenet_blocked_since_ &&
+    (now - *frenet_blocked_since_).seconds() >= param_.always_frenet_astar_after_sec) {
+    if (following_reference_) {
+      RCLCPP_INFO(
+        get_logger(), "[always] boxed in %.1f s (free %.2f m): handing to A*",
+        (now - *frenet_blocked_since_).seconds(), best->free_until);
+    }
+    give_up("boxed in");
+    return;
+  }
+  // Coming back from A*: only once a shift is clear all the way, for a moment.
+  if (!following_reference_) {
+    if (!fully_free && stop_at < param_.always_frenet_resume_free_m) {
+      reference_clear_since_.reset();
+      frenet_trajectory_.reset();
+      return;
+    }
+    if (!reference_clear_since_) {
+      reference_clear_since_ = now;
+    }
+    if ((now - *reference_clear_since_).seconds() < param_.always_reference_clear_hold_sec) {
+      return;
+    }
+  }
+
+  if (std::abs(best->target - frenet_target_d_) > 1e-3) {
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 500,
+      "[always] frenet shift %.2f m over %.1f m (robot at %.2f m)%s", best->target, best->length,
+      d0, fully_free ? "" : " -- blocked ahead, stopping short");
+  }
+  frenet_target_d_ = best->target;
+  // Side commitment: taken with the first shift to a side -- but only for an obstacle already
+  // close on the path (always.frenet.commit_dist_m).  Far away the robot sees a few points of
+  // it (a parked car at 18 m is ~50 points of bumper), and a side chosen from that picture
+  // must not be locked in.  Released once the robot is back on the path.
+  if (side_of(best->target) != 0 && commit_ok) {
+    if (frenet_side_ != side_of(best->target)) {
+      RCLCPP_INFO(
+        get_logger(), "[always] passing on the %s", best->target > 0.0 ? "left" : "right");
+    }
+    frenet_side_ = side_of(best->target);
+  } else if (frenet_side_ != 0 && std::abs(d0) < 0.15) {
+    frenet_side_ = 0;
+  }
+
+  autoware_planning_msgs::msg::Trajectory traj;
+  traj.header.frame_id = "map";
+  traj.header.stamp = now;
+  const double limit = speed_limit();
+  const double decel = std::max(0.1, param_.always_frenet_stop_decel);
+  for (size_t k = 0; k < best->poses.size(); ++k) {
+    if (!fully_free && best->s[k] > stop_at) {
+      break;
+    }
+    autoware_planning_msgs::msg::TrajectoryPoint point;
+    point.pose = best->poses[k];
+    double v = limit;
+    if (!fully_free) {
+      v = std::min(v, std::sqrt(2.0 * decel * std::max(0.0, stop_at - best->s[k])));
+    }
+    point.longitudinal_velocity_mps = static_cast<float>(v);
+    traj.points.push_back(point);
+  }
+  if (traj.points.size() < 2) {
+    // Stop point at the robot: hold, but keep a two-point geometry along the shift.
+    traj.points.clear();
+    for (size_t k = 0; k < std::min<size_t>(2, best->poses.size()); ++k) {
+      autoware_planning_msgs::msg::TrajectoryPoint point;
+      point.pose = best->poses[k];
+      point.longitudinal_velocity_mps = 0.0f;
+      traj.points.push_back(point);
+    }
+  }
+  traj.points.back().longitudinal_velocity_mps = 0.0f;
+  frenet_trajectory_ = traj;
+  set(true, fully_free ? "a shift is clear" : "following, stopping short");
+}
+
+void StuckRecoverySupervisorNode::step_always()
+{
+  if (!may_drive_always()) {
+    goal_holding_ = false;
+    following_reference_ = false;
+    reference_clear_since_.reset();
+    frenet_trajectory_.reset();
+    frenet_blocked_since_.reset();
+    frenet_target_d_ = 0.0;
+    frenet_side_ = 0;
+    transition(State::NOMINAL, "mode always: not autonomous, no route, emergency or turning in place");
+    return;
+  }
+  // At the goal and stopped: hold until the route is ARRIVED (may_drive_always() then ends
+  // this) or replaced (enter_always() clears the hold).
+  {
+    const double speed = std::abs(
+      velocity_ ? velocity_->longitudinal_velocity : odom_->twist.twist.linear.x);
+    const double to_goal = distance2d(odom_->pose.pose, route_->goal_pose);
+    if (!goal_holding_ && to_goal <= param_.always_goal_hold_dist_m && speed < 0.05) {
+      goal_holding_ = true;
+      RCLCPP_INFO(
+        get_logger(), "[always] at the goal (%.2f m): holding still for the arrival check", to_goal);
+    }
+    if (goal_holding_) {
+      return;
+    }
+  }
+  reselect_preset_while_driving();
+
+  if (!refresh_reference_from_behavior_path()) {
+    // No fresh behavior path: the centerline keeps the robot going, without the map modules'
+    // velocities.  Captured once on the switch, not every tick.
+    if (always_reference_from_path_ || reference_path_.empty()) {
+      if (always_reference_from_path_) {
+        RCLCPP_WARN(get_logger(), "[always] behavior path stale; falling back to the centerline");
+      }
+      capture_reference_path();
+      reference_velocity_.clear();
+      always_reference_from_path_ = false;
+    }
+  }
+
+  if (!costmap_is_fresh()) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 2000, "[always] waiting for a fresh recovery costmap");
+  }
+  consider_candidate_plan();
+  update_adopted_segment();
+  place_rolling_goal();
+  update_reference_following();
+
+  if (aeb_holding_) {
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 2000, "[always] brake holding for %.1f s: %s",
+      (this->now() - aeb_hold_since_).seconds(), aeb_reason_.c_str());
+  }
 }
 
 }  // namespace autoware::stuck_recovery_supervisor

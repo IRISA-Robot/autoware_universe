@@ -135,6 +135,12 @@ BehaviorPathPlannerNode::BehaviorPathPlannerNode(const rclcpp::NodeOptions & nod
       turn_signal_roundabout_angle_threshold_deg, turn_signal_roundabout_backward_depth);
   }
 
+  // [RECOVERY-ALWAYS 2026-12-10] When the stuck-recovery supervisor drives in "always" mode the
+  // scenario stays RECOVERY for the whole mission, but recovery still steers by the path this
+  // node (and behavior_velocity after it) produces: the avoidance shift and the stop points of
+  // the map modules.  So keep planning under RECOVERY too; the output is simply not selected.
+  run_in_recovery_scenario_ = declare_parameter<bool>("run_in_recovery_scenario", false);
+
   // Start timer
   {
     const auto planning_hz = declare_parameter<double>("planning_hz");
@@ -325,7 +331,9 @@ void BehaviorPathPlannerNode::run()
   RCLCPP_DEBUG(get_logger(), "----- BehaviorPathPlannerNode start -----");
 
   // behavior_path_planner runs only in LANE DRIVING scenario.
-  const bool is_lane_driving = current_scenario_->current_scenario == Scenario::LANEDRIVING;
+  const bool is_lane_driving =
+    current_scenario_->current_scenario == Scenario::LANEDRIVING ||
+    (run_in_recovery_scenario_ && current_scenario_->current_scenario == Scenario::RECOVERY);
   if (!is_lane_driving) {
     was_lane_driving_ = false;
     return;

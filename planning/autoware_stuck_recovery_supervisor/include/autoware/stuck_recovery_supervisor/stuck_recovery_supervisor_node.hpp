@@ -33,6 +33,8 @@
 #include <autoware_internal_planning_msgs/msg/scenario.hpp>
 #include <autoware_active_route_window_msgs/msg/active_route_window.hpp>
 #include <autoware_planning_msgs/msg/lanelet_route.hpp>
+#include <autoware_perception_msgs/msg/predicted_objects.hpp>
+#include <autoware_planning_msgs/msg/path.hpp>
 #include <autoware_planning_msgs/msg/trajectory.hpp>
 #include <autoware_stuck_recovery_msgs/msg/recovery_state.hpp>
 #include <autoware_stuck_recovery_msgs/msg/stuck_diagnosis.hpp>
@@ -405,6 +407,48 @@ private:
     double crossing_fence_handback_dist_m{1.0};    // stopped this close to the cut: hand back
     double crossing_fence_latch_release_dist_m{40.0};  // or travelled this far: latch off
 
+    // [RECOVERY-ALWAYS 2026-12-10] mode "always": recovery drives the whole mission.
+    // The reference path is lane driving's own path (behavior_path + behavior_velocity: the
+    // avoidance shift and the map modules' stop points), refreshed every tick, and the escape
+    // goal rolls along it always_goal_ahead_m in front of the robot.
+    std::string topic_behavior_path;
+    std::string topic_objects{"/perception/object_recognition/objects"};
+    double always_goal_ahead_m{8.0};          // where the rolling goal is placed [m]
+    double always_goal_min_ahead_m{3.0};      // never closer than this, when searching for a free pose
+    double always_goal_replace_within_m{5.5}; // re-place the goal once it is this close [m]
+    double always_speed_limit_mps{1.39};      // cruise speed of the recovery plan [m/s]
+    bool always_use_reference_velocity{true}; // cap the plan by the path's velocities (stop points)
+    double always_preset_reselect_sec{1.0};   // how often the lanelet's preset is looked up again
+    double always_behavior_path_timeout_sec{1.0};  // older than this: fall back to the centerline
+    // Follow the reference path itself while it is clear and the robot is on it; freespace (A*)
+    // only when it is not.  A* plans are arcs at the minimum turning radius joined by straights,
+    // which the velocity smoother's lateral-acceleration limit holds to ~0.95 m/s.
+    bool always_reference_follow{true};
+    double always_frenet_max_offset_m{1.2};     // widest shift either side [m]
+    double always_frenet_offset_step_m{0.1};
+    std::vector<double> always_frenet_lengths_m{1.5, 2.5, 4.0, 6.0};  // transition lengths [m]
+    double always_frenet_max_curvature{1.2};    // steering cap (min radius 0.6 m) [1/m]
+    double always_frenet_max_lateral_accel{0.5};
+    double always_frenet_boxed_speed_mps{0.1};  // slower than this with no way through = boxed in
+    double always_frenet_commit_dist_m{8.0};   // commit to a side only for an obstacle this close on the path
+    double always_frenet_w_side_flip{3.0};     // extra cost for the side opposite the committed one
+    double always_frenet_switch_margin{0.3};   // a new shift must be this much cheaper
+    double always_frenet_wall_margin_m{0.0};    // clearance to the lanelet walls for a shift [m]
+    std::vector<std::string> always_keep_preset_speed{"crossing"};  // presets keeping their speed
+    double always_goal_hold_dist_m{1.0};        // stopped this close to the goal: hold [m]
+    double always_goal_final_m{3.0};            // path this short to the goal: final approach [m]  // kappa v^2 limit [m/s^2]
+    double always_frenet_resume_free_m{2.0};    // back from A* with this much room to follow [m]
+    double always_frenet_max_heading_rad{0.6};  // robot heading vs path, else A*
+    double always_frenet_margin_m{0.2};         // footprint clearance when choosing [m]
+    double always_frenet_stop_gap_m{0.5};       // stop this far short of first contact [m]
+    double always_frenet_stop_decel{0.8};       // velocity profile into that stop [m/s^2]
+    double always_frenet_astar_after_sec{4.0};  // boxed in this long: hand to A*
+    double always_frenet_w_offset{1.0};
+    double always_frenet_w_change{0.5};
+    double always_frenet_w_length{1.0};
+    double always_reference_clear_hold_sec{0.5};  // clear this long before going back to the path
+    double always_reference_lookahead_m{15.0};    // length of the trajectory built on the path [m]
+
     // topics
     std::string topic_odometry;
     std::string topic_velocity_status;
@@ -463,6 +507,15 @@ private:
   void step_suspect();
   void step_probe();
   void step_recovery();
+  // [RECOVERY-ALWAYS 2026-12-10]
+  void step_always();
+  void enter_always(const std::string & why);
+  bool may_drive_always() const;
+  bool refresh_reference_from_behavior_path();
+  void place_rolling_goal();
+  void reselect_preset_while_driving();
+  void apply_reference_velocity_cap(autoware_planning_msgs::msg::Trajectory & traj) const;
+  double speed_limit() const;
   void step_blocked();
   void step_cooldown();
   /// Give up on this episode: record why, and go to COOLDOWN so the next one starts fresh.
@@ -477,7 +530,7 @@ private:
   bool may_enter_transit();
   /// Trajectory along the reference path from the robot, at recovery_speed_limit_mps,
   /// signed by the mission's direction of travel.
-  autoware_planning_msgs::msg::Trajectory build_transit_trajectory() const;
+  autoware_planning_msgs::msg::Trajectory build_transit_trajectory(double lookahead_m = -1.0) const;
   /// Signed heading error between the robot and the reference path's direction of travel.
   std::optional<double> heading_error_to_reference() const;
   /// True when the robot is stopped and there is no usable velocity left ahead of it in
@@ -755,6 +808,29 @@ private:
   double progress_since_entry_m_{0.0};
 
   std::vector<geometry_msgs::msg::Pose> reference_path_{};
+  // [RECOVERY-ALWAYS 2026-12-10] Velocity of each reference_path_ point, when the reference
+  // came from the behavior path (empty otherwise).
+  std::vector<double> reference_velocity_{};
+  bool always_{false};
+  autoware_planning_msgs::msg::Path::ConstSharedPtr behavior_path_{};
+  rclcpp::Time behavior_path_at_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time preset_checked_at_{0, 0, RCL_ROS_TIME};
+  bool always_reference_from_path_{false};
+  bool following_reference_{false};
+  std::optional<autoware_planning_msgs::msg::Trajectory> frenet_trajectory_{};
+  std::optional<rclcpp::Time> frenet_blocked_since_{};
+  double frenet_target_d_{0.0};
+  bool goal_holding_{false};
+  int frenet_side_{0};  // -1 right, 0 none, +1 left
+  // [RECOVERY-ALWAYS 2026-12-10] Perception objects, as whole shapes: the points layer holds
+  // only the faces the lidar sees (a parked car is a bumper-wide line with an empty body).
+  autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr objects_{};
+  rclcpp::Time objects_at_{0, 0, RCL_ROS_TIME};
+  rclcpp::Subscription<autoware_perception_msgs::msg::PredictedObjects>::SharedPtr sub_objects_{};
+  bool aeb_points_only_{false};
+  std::optional<rclcpp::Time> reference_clear_since_{};
+  void update_reference_following();
+  rclcpp::Subscription<autoware_planning_msgs::msg::Path>::SharedPtr sub_behavior_path_{};
   std::optional<geometry_msgs::msg::Pose> escape_goal_{};
   std::vector<geometry_msgs::msg::Pose> goal_candidates_{};
   size_t goal_index_{0};
