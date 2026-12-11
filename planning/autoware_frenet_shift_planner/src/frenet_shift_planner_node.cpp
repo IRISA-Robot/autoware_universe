@@ -503,6 +503,7 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     bool fully_free{false};
     bool wall_ok{true};
     double cost{0.0};
+    std::string blocker;  // what stopped it (source, map position, clearance)
   };
 
   // Sharper shifts the slower the robot goes, capped by the steering.
@@ -774,6 +775,13 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     }
     return d;
   };
+  // What the last hit was: for the log, so a stop can be traced to a point or an object.
+  std::string last_hit;
+  const auto describe = [&](const char * src, const double x, const double y, const double gap) {
+    std::ostringstream o;
+    o << std::fixed << std::setprecision(2) << src << "@(" << x << "," << y << ") gap " << gap;
+    last_hit = o.str();
+  };
   // An obstacle closer than `margin` to the footprint at pose p.
   const auto footprint_hits = [&](const geometry_msgs::msg::Pose & p, const double margin) {
     const double yaw = tf2::getYaw(p.orientation);
@@ -805,7 +813,11 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
                      const double lat = -sy * dx + cy * dy;
                      const double ex = std::max({-rear - lon, 0.0, lon - front});
                      const double ey = std::max(std::abs(lat) - hw, 0.0);
-                     return ex * ex + ey * ey < m2;
+                     if (ex * ex + ey * ey < m2) {
+                       describe("point", fx, fy, std::hypot(ex, ey));
+                       return true;
+                     }
+                     return false;
                    })) {
       return true;
     }
@@ -822,11 +834,14 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
         const double ex = std::max({-rear - lon, 0.0, lon - front});
         const double ey = std::max(std::abs(lat) - hw, 0.0);
         if (std::hypot(ex, ey) < o.r + margin) {
+          describe("object(cyl)", o.cx, o.cy, std::hypot(ex, ey) - o.r);
           return true;
         }
         continue;
       }
-      if (poly_dist(fp, o.world) < margin) {
+      const double gap = poly_dist(fp, o.world);
+      if (gap < margin) {
+        describe("object", o.cx, o.cy, gap);
         return true;
       }
     }
@@ -886,6 +901,10 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
       if (c.fully_free && footprint_hits(c.poses[k], margin)) {
         c.free_until = c.s[k];
         c.fully_free = false;
+        std::ostringstream o;
+        o << std::fixed << std::setprecision(2) << last_hit << " (margin " << margin << ", pose d "
+          << c.d[k] << ")";
+        c.blocker = o.str();
       }
       if (!trusted && !locked[k] && c.s[k] <= c.free_until && leaves_lane(c.poses[k])) {
         c.wall_ok = false;
@@ -1026,10 +1045,22 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
         why << " " << t << ":" << b->free_until << (b->wall_ok ? "" : "W");
       }
     }
+    std::string held_by;
+    std::string zero_by;
+    for (const auto & c : candidates) {
+      if (std::abs(c.target - target_d_) < 1e-3 && held_by.empty() && !c.blocker.empty()) {
+        held_by = c.blocker;
+      }
+      if (std::abs(c.target) < 1e-3 && zero_by.empty() && !c.blocker.empty()) {
+        zero_by = c.blocker;
+      }
+    }
     RCLCPP_INFO_THROTTLE(
       get_logger(), *get_clock(), 1000,
-      "[frenet] no shift is clear (horizon %.1f m, %zu objects); free_until per offset:%s",
-      horizon, objs.size(), why.str().c_str());
+      "[frenet] no shift is clear (horizon %.1f m, %zu objects, start d %.2f); free_until per "
+      "offset:%s | in hand %.2f blocked by %s | d=0 blocked by %s",
+      horizon, objs.size(), ps_d, why.str().c_str(), target_d_, held_by.empty() ? "-" : held_by.c_str(),
+      zero_by.empty() ? "-" : zero_by.c_str());
     for (const auto & c : candidates) {
       if (!c.wall_ok) {
         continue;
