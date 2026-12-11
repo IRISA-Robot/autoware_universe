@@ -247,9 +247,17 @@ void AstarSearch::setCollisionFreeDistanceMap()
         const IndexXY n_index{x, y};
         const double offset = std::abs(offset_x) + std::abs(offset_y);
         if (isOutOfRange(n_index) || isObs(n_index) || offset < 1) continue;
-        if (getObstacleEDT(n_index).distance < 0.5 * collision_vehicle_shape_.width) continue;
+        const double edt = getObstacleEDT(n_index).distance;
+        if (edt < 0.5 * collision_vehicle_shape_.width) continue;
         const int n_id = indexToId(n_index);
-        const double dist = current.second + (sqrt(offset) * costmap_.info.resolution);
+        double step = sqrt(offset) * costmap_.info.resolution;
+        if (astar_param_.heuristic_obstacle_penalty > 0.0 && astar_param_.heuristic_obstacle_range > 0.0) {
+          // See AstarParam::heuristic_obstacle_penalty.
+          const double clearance = edt - 0.5 * collision_vehicle_shape_.width;
+          const double p = std::clamp(1.0 - clearance / astar_param_.heuristic_obstacle_range, 0.0, 1.0);
+          step *= 1.0 + astar_param_.heuristic_obstacle_penalty * p;
+        }
+        const double dist = current.second + step;
         if (closed[n_id] || col_free_distance_map_[n_id] < dist) continue;
         col_free_distance_map_[n_id] = dist;
         heap.push({n_index, dist});
@@ -275,9 +283,28 @@ void AstarSearch::setStartNode(const double cost_offset)
   openlist_.push(start_node);
 }
 
-double AstarSearch::estimateCost(const Pose & pose, const IndexXYT & index) const
+double AstarSearch::estimateCost(
+  const Pose & pose, const IndexXYT & index, const bool is_back) const
 {
   double total_cost = col_free_distance_map_[indexToId(index)];
+  if (is_back && !is_backward_search_ && astar_param_.back_lookahead > 0.0) {
+    // See AstarParam::back_lookahead: judge a backward node by where its nose points.
+    const double la = astar_param_.back_lookahead;
+    const double yaw = tf2::getYaw(pose.orientation);
+    Pose ahead = pose;
+    ahead.position.x += la * std::cos(yaw);
+    ahead.position.y += la * std::sin(yaw);
+    const auto ahead_index = pose2index(costmap_, ahead, planner_common_param_.theta_size);
+    const double unreached = 0.5 * std::numeric_limits<double>::max();
+    const double d_ahead = isOutOfRange(ahead_index)
+                             ? unreached
+                             : col_free_distance_map_[indexToId(ahead_index)];
+    if (d_ahead < unreached) {
+      total_cost = d_ahead + la;
+    } else if (total_cost < unreached) {
+      total_cost += 2.0 * la;  // the nose points into an obstacle or off the grid
+    }
+  }
   // Temporarily, until reeds_shepp gets stable.
   if (use_reeds_shepp_) {
     total_cost =
@@ -382,7 +409,7 @@ void AstarSearch::expandNodes(AstarNode & current_node, const bool is_back)
     move_cost += getLatDistanceCost(next_pose);
     if (is_direction_switch) move_cost += getDirectionChangeCost(current_node.dir_distance);
 
-    double total_cost = move_cost + estimateCost(next_pose, next_index);
+    double total_cost = move_cost + estimateCost(next_pose, next_index, is_back);
     // Compare cost
     if (next_node->status == NodeStatus::None || next_node->fc > total_cost) {
       next_node->status = NodeStatus::Open;

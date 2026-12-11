@@ -62,6 +62,29 @@ struct AstarParam
   // driven.  The search expands in steps of expansion_distance, so without this the
   // cheapest cusp is routinely a single 0.5 m step.
   double min_leg_length{0.0};
+
+  // [BACK-LOOKAHEAD 2026-12-11] Where a node reached by driving BACKWARDS is judged from [m].
+  // The collision-free distance map holds, per cell, the distance for a point at base_link (the
+  // rear axle) to drive to the goal around the obstacles -- it does not know the heading.  A
+  // backward step that moves the rear axle towards the side the robot escapes on therefore looks
+  // closest, although it turns the nose AWAY from that side (replayed with the real cost
+  // functions, GAMA recovery 2026-12-11: rear-to-the-right, nose 73 deg left, chose by 0.14 over
+  // rear-to-the-left, then a full-lock forward leg threw the robot at the right wall).  With this
+  // > 0, a backward node reads the map this far ahead of base_link along the nose (plus this
+  // distance): it is judged by where driving forward from it leads.  Straight back is then
+  // preferred, and when it must turn, the turn that points the nose to the escape side.  The
+  // side itself is still chosen by the map.  0 = upstream behaviour.  Forward search only.
+  double back_lookahead{0.0};
+
+  // [HEUR-OBS-PENALTY 2026-12-11] Nav2 Smac's cost_penalty, for a binary costmap.  The
+  // collision-free distance map (the 2D part of the heuristic) is a shortest route for a point;
+  // on a 0/100 grid it hugs walls and obstacles as closely as the half width allows, so the
+  // search is pulled towards reversing/driving along them.  With heuristic_obstacle_penalty
+  // w > 0, every step of that map costs (1 + w * p), p = 1 - clearance / range clamped to
+  // [0, 1], clearance = EDT distance - half the vehicle width: the reference route runs down the
+  // middle of the lane / the gap.  0 = upstream behaviour.
+  double heuristic_obstacle_penalty{0.0};
+  double heuristic_obstacle_range{1.0};
 };
 
 struct AstarNode
@@ -124,7 +147,10 @@ public:
         node.declare_parameter<double>("astar.smoothness_weight"),
         node.declare_parameter<double>("astar.obstacle_distance_weight"),
         node.declare_parameter<double>("astar.goal_lat_distance_weight"),
-        node.declare_parameter<double>("astar.min_leg_length_m", 0.0)},
+        node.declare_parameter<double>("astar.min_leg_length_m", 0.0),
+        node.declare_parameter<double>("astar.back_lookahead_m", 0.0),
+        node.declare_parameter<double>("astar.heuristic_obstacle_penalty", 0.0),
+        node.declare_parameter<double>("astar.heuristic_obstacle_range_m", 1.0)},
       node.get_clock())
   {
   }
@@ -149,7 +175,7 @@ private:
   void resetData();
   void setPath(const AstarNode & goal);
   void setStartNode(const double cost_offset = 0.0);
-  double estimateCost(const Pose & pose, const IndexXYT & index) const;
+  double estimateCost(const Pose & pose, const IndexXYT & index, bool is_back = false) const;
   bool isGoal(const AstarNode & node) const;
   void setShiftedGoalPose(const Pose & goal_pose, const double lat_offset) const;
   Pose node2pose(const AstarNode & node) const;

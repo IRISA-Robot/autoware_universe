@@ -342,6 +342,11 @@ private:
     double cusp_arrived_distance_m{0.5};
     double cusp_stopped_sec{1.0};
     double replan_at_cusp_tolerance_m{0.15};
+    // [CUSP-JOIN 2026-12-11] Stopped further than the tolerance from the cusp, the next segment
+    // is still taken -- from where the robot stands on it -- if the robot is within this
+    // distance of it and this heading of it.  Otherwise the plan is dropped as before.
+    double cusp_join_lateral_m{0.15};
+    double cusp_join_heading_rad{0.26};
     // Plan optimizer.  Cost of a plan = obstruction inside the internal AEB's window, each
     // pose weighted w(s) = clamp(reference_distance / s, 1, max_weight) by its distance s
     // along the plan, integrated over arc; plus stop_penalty when adopting it means stopping
@@ -498,6 +503,10 @@ private:
   void update_adopted_segment();
   void adopt_plan(const autoware_planning_msgs::msg::Trajectory & plan, const std::string & why);
   void drop_adopted_plan();
+  /// Index of the point the next segment [from, to] should start at so it begins where the
+  /// robot already stands on it; nullopt if the robot is not on it (see CUSP-JOIN).
+  std::optional<size_t> join_next_segment(
+    const autoware_planning_msgs::msg::Trajectory & plan, size_t from, size_t to) const;
   /// The internal AEB's window over `traj`: from the pose nearest the robot to
   /// aeb_lookahead_m, counting only obstruction beyond what the robot already stands on.  Returns the weighted, arc-integrated obstruction.  When
   /// `first_blocked_out` is non-null it receives the first pose the brake would stop for.

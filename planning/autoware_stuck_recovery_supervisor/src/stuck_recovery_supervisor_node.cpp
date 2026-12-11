@@ -194,6 +194,8 @@ void StuckRecoverySupervisorNode::load_parameters()
   p.recovery_overspeed_ratio = declare_parameter<double>("recovery_overspeed_ratio", 1.5);
   p.min_engageable_stop_distance_m =
     declare_parameter<double>("min_engageable_stop_distance_m", 1.5);
+  p.cusp_join_lateral_m = declare_parameter<double>("cusp_join_lateral_m", 0.15);
+  p.cusp_join_heading_rad = declare_parameter<double>("cusp_join_heading_rad", 0.26);
   p.allow_counter_mission_legs = declare_parameter<bool>("allow_counter_mission_legs", true);
   p.max_direction_changes =
     static_cast<int>(declare_parameter<int64_t>("max_direction_changes", 2));
@@ -3849,26 +3851,38 @@ void StuckRecoverySupervisorNode::update_adopted_segment()
     const double stopped_for = is_stopped_ ? (now - stopped_since_).seconds() : 0.0;
     const double miss = distance2d(plan.points[seg_target_].pose, odom_->pose.pose);
     if (stopped_for >= param_.cusp_stopped_sec && miss <= param_.cusp_arrived_distance_m) {
-      if (miss > param_.replan_at_cusp_tolerance_m) {
-        // The next segment was planned to start AT this cusp, with the cusp's heading.
-        // Starting it from here means chasing it with a hard steer.  Drop the rest; the
-        // next freespace plan, made from where the robot actually is, takes over.
-        RCLCPP_WARN(
-          get_logger(),
-          "[episode %u] stopped %.2f m from the cusp (tolerance %.2f m); dropping the rest of "
-          "the plan for a fresh one from here",
-          episode_id_, miss, param_.replan_at_cusp_tolerance_m);
-        drop_adopted_plan();
-        freespace_trajectory_.reset();
-        return;
-      }
       const auto next =
         fs_utils::get_next_target_index(plan.points.size(), adopted_reversing_, seg_target_);
+      size_t next_start = seg_target_;
+      if (miss > param_.replan_at_cusp_tolerance_m) {
+        // [CUSP-JOIN 2026-12-11] The PID enters STOPPING 1.0 m before a stop point and parks
+        // the robot ~0.5 m short of the cusp; it then never reaches the 0.15 m tolerance, and
+        // dropping the plan meant standing still for a fresh A* plan + re-engage on every cusp
+        // (all 2026-12-11 episodes; "cusp reached" was never logged).  Instead, join the next
+        // segment where the robot already IS on it: the next leg starts at the cusp with the
+        // cusp's heading, so its first metre runs back over the spot the robot stopped on.  Only
+        // when that join is tight (lateral and heading) and leaves an engageable leg; otherwise
+        // the old drop, because chasing a leg far off the robot means a hard steer.
+        const auto join = join_next_segment(plan, seg_target_, next);
+        if (!join) {
+          RCLCPP_WARN(
+            get_logger(),
+            "[episode %u] stopped %.2f m from the cusp (tolerance %.2f m) and the next segment "
+            "does not pass the robot; dropping the rest of the plan for a fresh one from here",
+            episode_id_, miss, param_.replan_at_cusp_tolerance_m);
+          drop_adopted_plan();
+          freespace_trajectory_.reset();
+          return;
+        }
+        next_start = *join;
+      }
       if (next != seg_target_) {
         RCLCPP_INFO(
-          get_logger(), "[episode %u] cusp reached (%.2f m off); starting the next segment",
-          episode_id_, miss);
-        seg_prev_ = seg_target_;
+          get_logger(),
+          "[episode %u] cusp reached (%.2f m off); starting the next segment at point %zu of "
+          "%zu..%zu",
+          episode_id_, miss, next_start, seg_target_, next);
+        seg_prev_ = next_start;
         seg_target_ = next;
       }
     }
@@ -3876,6 +3890,62 @@ void StuckRecoverySupervisorNode::update_adopted_segment()
   freespace_trajectory_ = std::make_shared<const autoware_planning_msgs::msg::Trajectory>(
     fs_utils::get_partial_trajectory(plan, seg_prev_, seg_target_, this->get_clock()));
   freespace_traj_at_ = now;
+}
+
+std::optional<size_t> StuckRecoverySupervisorNode::join_next_segment(
+  const autoware_planning_msgs::msg::Trajectory & plan, const size_t from, const size_t to) const
+{
+  // Where on the next segment [from, to] the robot already stands, if it stands on it.
+  // Returns the index of the point the joined segment starts at (the one just behind the
+  // robot along the segment).  See the CUSP-JOIN note in update_adopted_segment().
+  if (!odom_ || to <= from || to >= plan.points.size()) {
+    return std::nullopt;
+  }
+  const auto & robot = odom_->pose.pose;
+  double best_lat = std::numeric_limits<double>::infinity();
+  size_t best_seg = from;
+  double best_t = 0.0;
+  for (size_t i = from; i < to; ++i) {
+    const auto & a = plan.points[i].pose.position;
+    const auto & b = plan.points[i + 1].pose.position;
+    const double dx = b.x - a.x;
+    const double dy = b.y - a.y;
+    const double len2 = dx * dx + dy * dy;
+    if (len2 < 1e-9) continue;
+    const double t =
+      std::clamp(((robot.position.x - a.x) * dx + (robot.position.y - a.y) * dy) / len2, 0.0, 1.0);
+    const double d = std::hypot(a.x + t * dx - robot.position.x, a.y + t * dy - robot.position.y);
+    if (d < best_lat) {
+      best_lat = d;
+      best_seg = i;
+      best_t = t;
+    }
+  }
+  if (!std::isfinite(best_lat) || best_lat > param_.cusp_join_lateral_m) {
+    return std::nullopt;
+  }
+  // Both are vehicle headings (A* poses carry the nose direction on reverse legs too).
+  const double seg_yaw = tf2::getYaw(plan.points[best_seg].pose.orientation);
+  const double heading_err =
+    std::abs(autoware_utils::normalize_radian(tf2::getYaw(robot.orientation) - seg_yaw));
+  if (heading_err > param_.cusp_join_heading_rad) {
+    return std::nullopt;
+  }
+  // The leg left from the robot has to be long enough for the controller to set off on.
+  double remaining = (1.0 - best_t) * distance2d(
+                                        plan.points[best_seg].pose, plan.points[best_seg + 1].pose);
+  for (size_t i = best_seg + 1; i < to; ++i) {
+    remaining += distance2d(plan.points[i].pose, plan.points[i + 1].pose);
+  }
+  if (remaining < param_.min_engageable_stop_distance_m) {
+    return std::nullopt;
+  }
+  RCLCPP_INFO(
+    get_logger(),
+    "[episode %u] joining the next segment where the robot stands: %.2f m off it, heading "
+    "%.1f deg off, %.2f m of it left",
+    episode_id_, best_lat, heading_err * 180.0 / M_PI, remaining);
+  return best_seg;
 }
 
 std::pair<size_t, size_t> StuckRecoverySupervisorNode::footprint_blocked_count(
