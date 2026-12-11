@@ -88,6 +88,10 @@ protected:  // for the static_centerline_generator package
     const std::vector<TrajectoryPoint> & traj_points,
     const std::vector<TrajectoryPoint> & optimized_points) const;
   void resetPreviousData();
+  // [NEW-AVOIDANCE 2026-12-11] velocity sign first (GAMA reverse paths: yaw = travel), yaw test
+  // only for an all-zero path; keeps the last answer when neither decides.
+  bool isPathDrivingForward(const std::vector<autoware_planning_msgs::msg::PathPoint> & points);
+  bool is_driving_forward_{true};
   autoware::sampler_common::State getPlanningState(
     autoware::sampler_common::State & state,
     const autoware::sampler_common::transform::Spline2D & path_spline) const;

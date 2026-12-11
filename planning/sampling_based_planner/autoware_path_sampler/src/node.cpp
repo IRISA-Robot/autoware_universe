@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <string>
 #include <vector>
@@ -243,15 +244,26 @@ void PathSampler::onPath(const Path::SharedPtr path_ptr)
     return;
   }
 
-  // 0. return if path is backward
-  // TODO(Maxime): support backward path
-  if (!autoware::motion_utils::isDrivingForward(path_ptr->points)) {
+  // 1. create planner data
+  const auto planner_data = createPlannerData(*path_ptr, *ego_state_ptr);
+
+  // 0. pass a backward path through unchanged
+  // [NEW-AVOIDANCE 2026-12-11] Upstream only WARNED here and then sampled the backward path as a
+  // forward one anyway.  And on GAMA the yaw test calls a reverse path forward: reverse_lane_follow
+  // paths carry yaw = direction of travel with negative velocity (same fix as path_optimizer
+  // 9ff8f39c0), so the forward footprint (0.9 m front) would be put where the 0.3 m rear is.
+  // Decide by the sign of the first non-zero velocity, the yaw test only for an all-zero path,
+  // and do not sample: convert the path to a trajectory as path_optimizer does.
+  if (!isPathDrivingForward(path_ptr->points)) {
     RCLCPP_WARN_THROTTLE(
       get_logger(), *get_clock(), 5000,
       "Backward path is NOT supported. Just converting path to trajectory");
+    resetPreviousData();
+    traj_pub_->publish(
+      autoware::motion_utils::convertToTrajectory(planner_data.traj_points, path_ptr->header));
+    time_keeper_ptr_->toc(__func__, "");
+    return;
   }
-  // 1. create planner data
-  const auto planner_data = createPlannerData(*path_ptr, *ego_state_ptr);
   // 2. generate trajectory
   const auto generated_traj_points = generateTrajectory(planner_data);
   // 3. extend trajectory to connect the optimized trajectory and the following path smoothly
@@ -275,6 +287,20 @@ void PathSampler::onPath(const Path::SharedPtr path_ptr)
   // NOTE: This function must be called after measuring onPath calculation time
   const auto calculation_time_msg = createStringStamped(now(), time_keeper_ptr_->getLog());
   debug_calculation_time_pub_->publish(calculation_time_msg);
+}
+
+bool PathSampler::isPathDrivingForward(
+  const std::vector<autoware_planning_msgs::msg::PathPoint> & points)
+{
+  for (const auto & p : points) {
+    if (std::abs(p.longitudinal_velocity_mps) > 1e-3) {
+      is_driving_forward_ = p.longitudinal_velocity_mps > 0.0;
+      return is_driving_forward_;
+    }
+  }
+  const auto by_yaw = autoware::motion_utils::isDrivingForward(points);
+  if (by_yaw) is_driving_forward_ = *by_yaw;
+  return is_driving_forward_;
 }
 
 bool PathSampler::isDataReady(
