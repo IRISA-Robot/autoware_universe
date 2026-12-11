@@ -431,7 +431,8 @@ private:
     double always_frenet_max_lateral_accel{0.5};
     double always_frenet_boxed_speed_mps{0.1};  // slower than this with no way through = boxed in
     double always_frenet_commit_dist_m{8.0};
-    double always_frenet_disable_tag_lookahead_m{6.0};  // see the disable_frenet lanelet tag   // commit to a side only for an obstacle this close on the path
+    double always_frenet_disable_tag_ramp_m{3.0};  // disable_frenet: back to d = 0 over this [m]
+    double always_frenet_crossing_max_lookahead_m{60.0};  // pre/road_crossing: horizon cap [m]
     double always_frenet_w_side_flip{3.0};     // extra cost for the side opposite the committed one
     double always_frenet_switch_margin{0.3};   // a new shift must be this much cheaper
     double always_frenet_wall_margin_m{0.0};    // clearance to the lanelet walls for a shift [m]
@@ -831,7 +832,8 @@ private:
   double frenet_target_d_{0.0};
   bool goal_holding_{false};
   int frenet_side_{0};  // -1 right, 0 none, +1 left
-  bool frenet_locked_{false};  // on / near a lanelet tagged disable_frenet: d = 0 only
+  bool frenet_locked_{false};    // a disable_frenet zone is on the frenet horizon
+  bool frenet_crossing_{false};  // on a pre_road_crossing / road_crossing lanelet
   // [RECOVERY-ALWAYS 2026-12-10] A* that finds nothing for its goal publishes nothing, so the
   // rolling goal used to be aimed at for ever.  After goal_retry_sec without a usable plan the
   // goal is moved: other poses along the path, nearer first, shifted sideways.

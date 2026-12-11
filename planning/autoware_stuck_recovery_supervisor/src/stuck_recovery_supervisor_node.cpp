@@ -355,8 +355,10 @@ void StuckRecoverySupervisorNode::load_parameters()
     declare_parameter<double>("always.frenet.boxed_speed_mps", p.always_frenet_boxed_speed_mps);
   p.always_frenet_commit_dist_m =
     declare_parameter<double>("always.frenet.commit_dist_m", p.always_frenet_commit_dist_m);
-  p.always_frenet_disable_tag_lookahead_m = declare_parameter<double>(
-    "always.frenet.disable_tag_lookahead_m", p.always_frenet_disable_tag_lookahead_m);
+  p.always_frenet_disable_tag_ramp_m = declare_parameter<double>(
+    "always.frenet.disable_tag_ramp_m", p.always_frenet_disable_tag_ramp_m);
+  p.always_frenet_crossing_max_lookahead_m = declare_parameter<double>(
+    "always.frenet.crossing_max_lookahead_m", p.always_frenet_crossing_max_lookahead_m);
   p.always_frenet_w_side_flip =
     declare_parameter<double>("always.frenet.w_side_flip", p.always_frenet_w_side_flip);
   p.always_frenet_switch_margin =
@@ -5599,6 +5601,89 @@ void StuckRecoverySupervisorNode::update_reference_following()
   }
   const double dd0 = std::tan(heading);
 
+  // Lanelet tags under a point (route lanelets only).
+  const auto map = map_ready_ ? route_handler_.getLaneletMapPtr() : nullptr;
+  const auto tag_at = [&](const double x, const double y, const auto & has_tag) {
+    if (!map) {
+      return false;
+    }
+    const lanelet::BasicPoint2d q(x, y);
+    const lanelet::BoundingBox2d bbox(
+      lanelet::BasicPoint2d(x - 0.05, y - 0.05), lanelet::BasicPoint2d(x + 0.05, y + 0.05));
+    for (const auto & ll : map->laneletLayer.search(bbox)) {
+      if (
+        has_tag(ll) && route_handler_.isRouteLanelet(ll) &&
+        !boost::geometry::disjoint(q, ll.polygon2d().basicPolygon())) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto disable_tag = [](const lanelet::ConstLanelet & ll) {
+    return ll.attributeOr("disable_frenet", false);
+  };
+  // [RECOVERY-ALWAYS 2026-12-11] Only the road crossing pair: on a pre_road_crossing or
+  // road_crossing lanelet the frenet horizon reaches past the end of the crossing, so a shift
+  // is chosen against every vehicle on the crossing -- not only those within commit_dist_m --
+  // and held across it.  The road_crossing FSM checks its vehicles along this same trajectory
+  // up to the crossing exit, so a shift clear of them is what lets it say GO.
+  const auto crossing_tag = [](const lanelet::ConstLanelet & ll) {
+    return ll.attributeOr("pre_road_crossing", false) || ll.attributeOr("road_crossing", false);
+  };
+  double lookahead = param_.always_reference_lookahead_m;
+  double crossing_end = -1.0;  // arc length at which the crossing ends, when on one
+  if (tag_at(odom_->pose.pose.position.x, odom_->pose.pose.position.y, crossing_tag)) {
+    // The end is where the path leaves the crossing lanelets for good: a path that cuts a
+    // corner between two of them leaves both polygons for a few points, and stopping there
+    // cut the horizon short (2026-12-11: 15 m from the pre lanelet of a 27 m crossing).
+    constexpr double kGapTolerance = 1.5;
+    double acc = 0.0;
+    double last = -1.0;
+    double out_since = -1.0;
+    for (size_t i = *nearest; i < reference_path_.size(); ++i) {
+      if (i > *nearest) {
+        acc += distance2d(reference_path_[i - 1], reference_path_[i]);
+      }
+      if (acc > param_.always_frenet_crossing_max_lookahead_m) {
+        break;
+      }
+      if (acc - last < 0.25) {
+        continue;
+      }
+      last = acc;
+      const auto & r = reference_path_[i].position;
+      if (tag_at(r.x, r.y, crossing_tag)) {
+        out_since = -1.0;
+        continue;
+      }
+      if (out_since < 0.0) {
+        out_since = acc;
+      }
+      if (acc - out_since >= kGapTolerance) {
+        crossing_end = out_since;
+        break;
+      }
+    }
+    if (crossing_end < 0.0 && out_since >= 0.0) {
+      crossing_end = out_since;
+    }
+    if (crossing_end < 0.0) {
+      crossing_end = std::min(acc, param_.always_frenet_crossing_max_lookahead_m);
+    }
+    lookahead = std::max(lookahead, crossing_end + base_to_front_m_ + base_to_rear_m_);
+  }
+  if ((crossing_end >= 0.0) != frenet_crossing_) {
+    frenet_crossing_ = crossing_end >= 0.0;
+    if (frenet_crossing_) {
+      RCLCPP_INFO(
+        get_logger(),
+        "[always] on a road crossing: it ends %.1f m ahead; frenet looks %.1f m ahead",
+        crossing_end, lookahead);
+    } else {
+      RCLCPP_INFO(get_logger(), "[always] off the road crossing: frenet horizon back to normal");
+    }
+  }
+
   // Reference from the robot forward, with arc lengths.
   std::vector<size_t> idx;
   std::vector<double> arc;
@@ -5608,7 +5693,7 @@ void StuckRecoverySupervisorNode::update_reference_following()
       if (i > *nearest) {
         acc += distance2d(reference_path_[i - 1], reference_path_[i]);
       }
-      if (acc > param_.always_reference_lookahead_m) {
+      if (acc > lookahead) {
         break;
       }
       idx.push_back(i);
@@ -5620,6 +5705,39 @@ void StuckRecoverySupervisorNode::update_reference_following()
     return;
   }
   const double horizon = arc.back();
+
+  // [RECOVERY-ALWAYS 2026-12-11] Lanelet tag disable_frenet=true, judged per POINT of the path:
+  // the points on a tagged lanelet keep d = 0 (lane driving's path, where precision matters --
+  // poles, a crossing's approach), the rest may shift.  A shift eases back to 0 over
+  // disable_tag_ramp_m before a tagged stretch and out again after it; when the stretch is
+  // nearer than that, the way back is forced as sharp as the steering allows.
+  std::vector<char> locked(idx.size(), 0);
+  {
+    double last = -1.0;
+    bool cur = false;
+    for (size_t k = 0; k < idx.size(); ++k) {
+      if (k == 0 || k + 1 == idx.size() || arc[k] - last >= 0.2) {
+        last = arc[k];
+        const auto & r = reference_path_[idx[k]].position;
+        cur = tag_at(r.x, r.y, disable_tag);
+      }
+      locked[k] = cur ? 1 : 0;
+    }
+    if (tag_at(odom_->pose.pose.position.x, odom_->pose.pose.position.y, disable_tag)) {
+      locked[0] = 1;
+    }
+  }
+  std::vector<std::pair<double, double>> zones;  // [start, end] arc lengths of tagged stretches
+  for (size_t k = 0; k < idx.size(); ++k) {
+    if (!locked[k]) {
+      continue;
+    }
+    if (zones.empty() || k == 0 || !locked[k - 1]) {
+      zones.emplace_back(arc[k], arc[k]);
+    }
+    zones.back().second = arc[k];
+  }
+  const bool robot_locked = locked[0] != 0;
 
   struct Candidate
   {
@@ -5641,26 +5759,101 @@ void StuckRecoverySupervisorNode::update_reference_following()
   const double max_curvature = std::min(
     param_.always_frenet_max_curvature,
     param_.always_frenet_max_lateral_accel / std::max(0.3 * 0.3, speed_now * speed_now));
-  const auto build = [&](const double target, const double length, Candidate & c) {
-    c.target = target;
-    c.length = length;
-    const double T = length;
+  // d(s) from the robot's (d0, d0') to `target` over `length`, then held.  Returns the largest
+  // d'' on the way (the curvature the shift asks of the steering).
+  const auto quintic = [&](
+                         const double target, const double T, std::vector<double> & d,
+                         std::vector<double> & dd) {
     const double D = target - d0;
     const double c3 = (20.0 * D - 12.0 * dd0 * T) / (2.0 * T * T * T);
     const double c4 = (-30.0 * D + 16.0 * dd0 * T) / (2.0 * T * T * T * T);
     const double c5 = (12.0 * D - 6.0 * dd0 * T) / (2.0 * T * T * T * T * T);
     double max_curv = 0.0;
+    d.assign(idx.size(), target);
+    dd.assign(idx.size(), 0.0);
     for (size_t k = 0; k < idx.size(); ++k) {
-      const double sk = arc[k];
-      double d = target;
-      double dd = 0.0;
-      if (sk < T) {
-        const double x = sk;
-        d = d0 + dd0 * x + c3 * x * x * x + c4 * x * x * x * x + c5 * x * x * x * x * x;
-        dd = dd0 + 3.0 * c3 * x * x + 4.0 * c4 * x * x * x + 5.0 * c5 * x * x * x * x;
+      const double x = arc[k];
+      if (x < T) {
+        d[k] = d0 + dd0 * x + c3 * x * x * x + c4 * x * x * x * x + c5 * x * x * x * x * x;
+        dd[k] = dd0 + 3.0 * c3 * x * x + 4.0 * c4 * x * x * x + 5.0 * c5 * x * x * x * x;
         const double ddd = 6.0 * c3 * x + 12.0 * c4 * x * x + 20.0 * c5 * x * x * x;
         max_curv = std::max(max_curv, std::abs(ddd));
       }
+    }
+    return max_curv;
+  };
+  // Inside a disable_frenet stretch the path follows this instead: back to d = 0 from where
+  // the robot is, the sharpest way the curvature limit allows -- or, if even that is too
+  // sharp, the sharpest the steering can do ("forced").
+  std::vector<double> lock_d;
+  std::vector<double> lock_dd;
+  if (!zones.empty()) {
+    std::vector<double> lengths = param_.always_frenet_lengths_m;
+    lengths.push_back(0.8);
+    std::sort(lengths.begin(), lengths.end());
+    double chosen = -1.0;
+    for (const double cap : {max_curvature, param_.always_frenet_max_curvature}) {
+      for (const double L : lengths) {
+        if (L < 0.5 || chosen > 0.0) {
+          continue;
+        }
+        std::vector<double> d;
+        std::vector<double> dd;
+        if (quintic(0.0, L, d, dd) <= cap) {
+          chosen = L;
+        }
+      }
+    }
+    if (chosen < 0.0) {
+      chosen = lengths.front();
+    }
+    quintic(0.0, chosen, lock_d, lock_dd);
+  }
+  // Weight of the shift at arc s: 1 away from the tagged stretches, 0 on them, a smooth step
+  // between.  Before a stretch the step never starts behind the robot, so d(0) = d0.
+  const double ramp = std::max(0.3, param_.always_frenet_disable_tag_ramp_m);
+  const auto smooth = [](double x) {
+    x = std::clamp(x, 0.0, 1.0);
+    return x * x * x * (10.0 - 15.0 * x + 6.0 * x * x);
+  };
+  const auto shift_weight = [&](const double s) {
+    double w = 1.0;
+    for (const auto & [a, b] : zones) {
+      if (s >= a - 1e-6 && s <= b + 1e-6) {
+        return 0.0;
+      }
+      if (s < a) {
+        const double L = std::min(ramp, a);
+        w = std::min(w, L > 1e-3 ? smooth((a - s) / L) : 0.0);
+      } else {
+        w = std::min(w, smooth((s - b) / ramp));
+      }
+    }
+    return w;
+  };
+  const auto build = [&](const double target, const double length, Candidate & c) {
+    c.target = target;
+    c.length = length;
+    std::vector<double> dv;
+    std::vector<double> ddv;
+    const double max_curv = quintic(target, length, dv, ddv);
+    if (!zones.empty()) {
+      for (size_t k = 0; k < idx.size(); ++k) {
+        const double w = shift_weight(arc[k]);
+        dv[k] = w * dv[k] + (1.0 - w) * lock_d[k];
+      }
+      // Slopes from the blended offsets; at the robot both parts start with d0'.
+      for (size_t k = 1; k < idx.size(); ++k) {
+        const size_t a = k - 1;
+        const size_t b = std::min(k + 1, idx.size() - 1);
+        const double ds = arc[b] - arc[a];
+        ddv[k] = ds > 1e-6 ? (dv[b] - dv[a]) / ds : ddv[k - 1];
+      }
+    }
+    for (size_t k = 0; k < idx.size(); ++k) {
+      const double sk = arc[k];
+      const double d = dv[k];
+      const double dd = ddv[k];
       const auto & r = reference_path_[idx[k]];
       const double ry = tf2::getYaw(r.orientation);
       geometry_msgs::msg::Pose p = r;
@@ -5705,7 +5898,7 @@ void StuckRecoverySupervisorNode::update_reference_following()
       const auto & op = o.kinematics.initial_pose_with_covariance.pose;
       if (std::hypot(op.position.x - odom_->pose.pose.position.x,
                      op.position.y - odom_->pose.pose.position.y) >
-          param_.always_reference_lookahead_m + 5.0) {
+          lookahead + 5.0) {
         continue;
       }
       ObjShape sh;
@@ -5850,7 +6043,7 @@ void StuckRecoverySupervisorNode::update_reference_following()
         }
         continue;
       }
-      if (!trusted && c.s[k] <= c.free_until &&
+      if (!trusted && !locked[k] && c.s[k] <= c.free_until &&
           footprint_hits(c.poses[k], param_.always_frenet_wall_margin_m, true)) {
         c.wall_ok = false;
         return;
@@ -5873,46 +6066,23 @@ void StuckRecoverySupervisorNode::update_reference_following()
         continue;
       }
       check(probe, param_.always_frenet_margin_m);
-      commit_ok = !probe.fully_free && probe.free_until <= param_.always_frenet_commit_dist_m;
+      // On a road crossing: any vehicle on it, however far along, is close enough.
+      const double commit_dist = crossing_end >= 0.0
+                                   ? std::max(param_.always_frenet_commit_dist_m, horizon)
+                                   : param_.always_frenet_commit_dist_m;
+      commit_ok = !probe.fully_free && probe.free_until <= commit_dist;
       break;
     }
   }
-  // [RECOVERY-ALWAYS 2026-12-10] Lanelet tag disable_frenet=true (route lanelets only): there
-  // the robot keeps to lane driving's path itself, d = 0 -- it still stops short behind an
-  // obstacle and still hands to A* when boxed in, but never shifts.  Checked under the robot
-  // and along the path up to always.frenet.disable_tag_lookahead_m, so a shift taken before
-  // the tagged lanelet is eased back to the path before the robot gets there.
-  bool lock_d0 = false;
-  if (const auto map = route_handler_.getLaneletMapPtr(); map && map_ready_) {
-    const auto tagged_at = [&](const double x, const double y) {
-      const lanelet::BasicPoint2d q(x, y);
-      const lanelet::BoundingBox2d bbox(
-        lanelet::BasicPoint2d(x - 0.05, y - 0.05), lanelet::BasicPoint2d(x + 0.05, y + 0.05));
-      for (const auto & ll : map->laneletLayer.search(bbox)) {
-        if (
-          ll.attributeOr("disable_frenet", false) && route_handler_.isRouteLanelet(ll) &&
-          !boost::geometry::disjoint(q, ll.polygon2d().basicPolygon())) {
-          return true;
-        }
-      }
-      return false;
-    };
-    lock_d0 = tagged_at(odom_->pose.pose.position.x, odom_->pose.pose.position.y);
-    for (size_t k = 0; !lock_d0 && k < idx.size(); k += 2) {
-      if (arc[k] > param_.always_frenet_disable_tag_lookahead_m) {
-        break;
-      }
-      const auto & r = reference_path_[idx[k]].position;
-      lock_d0 = tagged_at(r.x, r.y);
-    }
-  }
-  if (lock_d0 != frenet_locked_) {
-    frenet_locked_ = lock_d0;
+  const bool any_locked = !zones.empty();
+  if (any_locked != frenet_locked_) {
+    frenet_locked_ = any_locked;
     RCLCPP_INFO(
-      get_logger(), "[always] %s", lock_d0 ? "lanelet tagged disable_frenet: following the path, no shifts"
-                                            : "left the disable_frenet lanelets: shifts allowed again");
+      get_logger(), "[always] %s",
+      any_locked ? "disable_frenet stretch on the path: no shift on it"
+                 : "no disable_frenet stretch ahead any more");
   }
-  if (lock_d0) {
+  if (robot_locked) {
     frenet_side_ = 0;
   }
   if (!commit_ok && frenet_side_ != 0 && std::abs(d0) < 0.15) {
@@ -5923,9 +6093,6 @@ void StuckRecoverySupervisorNode::update_reference_following()
   const int n_side = static_cast<int>(std::round(param_.always_frenet_max_offset_m / step));
   for (int j = -n_side; j <= n_side; ++j) {
     const double target = j * step;
-    if (lock_d0 && j != 0) {
-      continue;
-    }
     for (const double length : param_.always_frenet_lengths_m) {
       if (length < 0.5) {
         continue;
