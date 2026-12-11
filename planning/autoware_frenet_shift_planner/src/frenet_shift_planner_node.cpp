@@ -128,6 +128,7 @@ FrenetShiftPlannerNode::FrenetShiftPlannerNode(const rclcpp::NodeOptions & optio
     declare_parameter<double>("crossing_max_lookahead_m", p_.crossing_max_lookahead_m);
   p_.back_length_m = declare_parameter<double>("back_length_m", p_.back_length_m);
   p_.side_release_push_m = declare_parameter<double>("side_release_push_m", p_.side_release_push_m);
+  p_.side_release_time_s = declare_parameter<double>("side_release_time_s", p_.side_release_time_s);
   p_.replan_deviation_m = declare_parameter<double>("replan_deviation_m", p_.replan_deviation_m);
   p_.grid_resolution = declare_parameter<double>("grid_resolution", p_.grid_resolution);
   p_.points_min_z = declare_parameter<double>("points_min_z", p_.points_min_z);
@@ -186,6 +187,7 @@ void FrenetShiftPlannerNode::reset_state()
 {
   target_d_ = 0.0;
   side_ = 0;
+  pushed_since_.reset();
   prev_plan_.clear();
 }
 
@@ -596,6 +598,7 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     double hl, hw;
     double r;
     std::vector<std::pair<double, double>> poly;
+    double reach{0.0};  // radius around (cx, cy) that holds the whole shape
   };
   std::vector<ObjShape> objs;
   if (
@@ -628,11 +631,19 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
           continue;
         }
       }
+      sh.reach = sh.r > 0.0 ? sh.r : std::hypot(sh.hl, sh.hw);
+      for (const auto & [px, py] : sh.poly) {
+        sh.reach = std::max(sh.reach, std::hypot(px, py));
+      }
       objs.push_back(std::move(sh));
     }
   }
+  // Only the objects within reach of the footprint at a pose are tested point by point (robot log
+  // 2026-12-11: 25 objects x every footprint sample took up to 106 ms per cycle).
+  std::vector<const ObjShape *> near_objs;
   const auto point_in_object = [&](const double x, const double y) {
-    for (const auto & o : objs) {
+    for (const auto * op : near_objs) {
+      const auto & o = *op;
       const double dx = x - o.cx;
       const double dy = y - o.cy;
       if (o.r > 0.0) {
@@ -674,6 +685,18 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     const double hw = vehicle_width_m_ * 0.5 + margin;
     const double front = base_to_front_m_ + margin;
     const double rear = base_to_rear_m_ + margin;
+    near_objs.clear();
+    {
+      const double fc = 0.5 * (front - rear);
+      const double fx = p.position.x + cy * fc;
+      const double fy = p.position.y + sy * fc;
+      const double fr = std::hypot(0.5 * (front + rear), hw);
+      for (const auto & o : objs) {
+        if (std::hypot(o.cx - fx, o.cy - fy) <= fr + o.reach) {
+          near_objs.push_back(&o);
+        }
+      }
+    }
     for (double lon = -rear; lon <= front + 1e-6; lon += step) {
       for (double lat = -hw; lat <= hw + 1e-6; lat += step) {
         const double x = p.position.x + cy * lon - sy * lat;
@@ -681,7 +704,7 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
         if (grid_ok && grid->occupied(x, y)) {
           return true;
         }
-        if (!objs.empty() && point_in_object(x, y)) {
+        if (!near_objs.empty() && point_in_object(x, y)) {
           return true;
         }
       }
@@ -790,11 +813,28 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
         same = &c;
       }
     }
-    if (!same || std::abs(same->target) > std::abs(target_d_) + p_.side_release_push_m) {
+    // Pushed: the shift in hand is no longer clear and the cheapest clear one on the side lies
+    // further out -- for side_release_time_s on end, so that object noise does not release it
+    // (robot log 2026-12-11: released and re-committed nearly every cycle).
+    bool in_hand_clear = false;
+    for (const auto & c : candidates) {
+      if (c.fully_free && c.wall_ok && std::abs(c.target - target_d_) < 1e-3) {
+        in_hand_clear = true;
+        break;
+      }
+    }
+    const bool pushed = !in_hand_clear && same &&
+                        std::abs(same->target) > std::abs(target_d_) + p_.side_release_push_m;
+    if (!pushed) {
+      pushed_since_.reset();
+    } else if (!pushed_since_) {
+      pushed_since_ = now;
+    } else if ((now - *pushed_since_).seconds() >= p_.side_release_time_s) {
       RCLCPP_INFO(
         get_logger(), "[frenet] obstacle moving into the %s side: side released",
         side_ > 0 ? "left" : "right");
       side_ = 0;
+      pushed_since_.reset();
     }
   }
   if (side_ != 0 && commit_ok) {

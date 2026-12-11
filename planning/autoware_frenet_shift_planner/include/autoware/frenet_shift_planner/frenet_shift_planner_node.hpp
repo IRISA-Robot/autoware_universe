@@ -64,7 +64,8 @@ struct Params
   double disable_tag_ramp_m{3.0};
   double crossing_max_lookahead_m{60.0};
   double back_length_m{5.0};
-  double side_release_push_m{0.15};  // cheapest clear shift on the committed side this much further out: side released
+  double side_release_push_m{0.15};
+    double side_release_time_s{0.5};  // ... for this long on end (not object noise)  // cheapest clear shift on the committed side this much further out: side released
     double replan_deviation_m{0.3};  // robot further than this from the last plan: shifts start at the robot
   double grid_resolution{0.1};
   double points_min_z{0.05};
@@ -129,6 +130,7 @@ private:
   };
   std::vector<PlanPoint> prev_plan_;
   int side_{0};
+  std::optional<rclcpp::Time> pushed_since_;
   bool on_crossing_{false};
   bool locked_logged_{false};
   bool blocked_logged_{false};
