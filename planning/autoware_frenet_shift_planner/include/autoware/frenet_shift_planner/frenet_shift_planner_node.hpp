@@ -1,0 +1,160 @@
+// Copyright 2026 IRISA
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef AUTOWARE__FRENET_SHIFT_PLANNER__FRENET_SHIFT_PLANNER_NODE_HPP_
+#define AUTOWARE__FRENET_SHIFT_PLANNER__FRENET_SHIFT_PLANNER_NODE_HPP_
+
+#include <autoware/route_handler/route_handler.hpp>
+#include <rclcpp/rclcpp.hpp>
+
+#include <autoware_map_msgs/msg/lanelet_map_bin.hpp>
+#include <autoware_perception_msgs/msg/predicted_objects.hpp>
+#include <autoware_planning_msgs/msg/lanelet_route.hpp>
+#include <autoware_planning_msgs/msg/path.hpp>
+#include <autoware_planning_msgs/msg/trajectory.hpp>
+#include <geometry_msgs/msg/pose.hpp>
+#include <nav_msgs/msg/odometry.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
+
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace autoware::frenet_shift_planner
+{
+
+struct Params
+{
+  double lookahead_m{15.0};
+  double max_offset_m{2.0};
+  double offset_step_m{0.1};
+  std::vector<double> lengths_m{1.5, 2.5, 4.0, 6.0};
+  double max_curvature{1.2};
+  double max_lateral_accel{0.5};
+  double max_heading_rad{0.6};
+  double margin_m{0.2};
+  double narrow_margin_m{0.12};
+  double wall_margin_m{0.0};
+  double stop_gap_m{0.5};
+  double stop_decel{0.8};
+  double w_offset{1.0};
+  double w_change{0.5};
+  double w_length{1.0};
+  double commit_dist_m{8.0};
+  double w_side_flip{3.0};
+  double switch_margin{0.3};
+  double disable_tag_ramp_m{3.0};
+  double crossing_max_lookahead_m{60.0};
+  double back_length_m{5.0};
+  double side_release_push_m{0.15};  // cheapest clear shift on the committed side this much further out: side released
+    double replan_deviation_m{0.3};  // robot further than this from the last plan: shifts start at the robot
+  double grid_resolution{0.1};
+  double points_min_z{0.05};
+  double points_max_z{1.5};
+  double pointcloud_timeout_sec{1.0};
+  double objects_timeout_sec{1.0};
+};
+
+/// Obstacle points of the latest pointcloud, rasterised in the map frame around the robot.
+struct PointsGrid
+{
+  double x0{0.0};
+  double y0{0.0};
+  double res{0.1};
+  int width{0};
+  int height{0};
+  std::vector<uint8_t> cells;
+  rclcpp::Time stamp;
+  bool contains(const double x, const double y) const
+  {
+    return x >= x0 && y >= y0 && x < x0 + width * res && y < y0 + height * res;
+  }
+  bool occupied(const double x, const double y) const
+  {
+    const int c = static_cast<int>((x - x0) / res);
+    const int r = static_cast<int>((y - y0) / res);
+    if (x < x0 || y < y0 || c >= width || r >= height) {
+      return false;
+    }
+    return cells[static_cast<size_t>(r) * width + c] != 0;
+  }
+};
+
+class FrenetShiftPlannerNode : public rclcpp::Node
+{
+public:
+  explicit FrenetShiftPlannerNode(const rclcpp::NodeOptions & options);
+
+private:
+  using Path = autoware_planning_msgs::msg::Path;
+  using Trajectory = autoware_planning_msgs::msg::Trajectory;
+  using TrajectoryPoint = autoware_planning_msgs::msg::TrajectoryPoint;
+
+  void on_path(const Path::ConstSharedPtr msg);
+  void on_pointcloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg);
+
+  /// The path as a trajectory, every pose shifted sideways by `offset` [m, left positive].
+  Trajectory pass_through(const Path & path, double offset) const;
+  void reset_state();
+  void publish_debug(const Trajectory & traj, bool free, std::optional<geometry_msgs::msg::Pose> stop);
+
+  Params p_;
+  double vehicle_width_m_{0.7};
+  double base_to_front_m_{0.9};
+  double base_to_rear_m_{0.3};
+
+  // frenet state (kept between cycles: hysteresis only, the path is replanned every cycle)
+  double target_d_{0.0};
+  struct PlanPoint
+  {
+    double x, y, d, dd;  // reference path point and the chosen shift (offset, slope) at it
+  };
+  std::vector<PlanPoint> prev_plan_;
+  int side_{0};
+  bool on_crossing_{false};
+  bool locked_logged_{false};
+  bool blocked_logged_{false};
+
+  nav_msgs::msg::Odometry::ConstSharedPtr odom_;
+  autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr objects_;
+  rclcpp::Time objects_at_;
+  std::shared_ptr<PointsGrid> grid_;
+
+  autoware::route_handler::RouteHandler route_handler_;
+  bool map_ready_{false};
+  autoware_planning_msgs::msg::LaneletRoute::ConstSharedPtr route_;
+
+  std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+
+  rclcpp::Subscription<Path>::SharedPtr sub_path_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr sub_odom_;
+  rclcpp::Subscription<autoware_perception_msgs::msg::PredictedObjects>::SharedPtr sub_objects_;
+  rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_pointcloud_;
+  rclcpp::Subscription<autoware_map_msgs::msg::LaneletMapBin>::SharedPtr sub_map_;
+  rclcpp::Subscription<autoware_planning_msgs::msg::LaneletRoute>::SharedPtr sub_route_;
+  rclcpp::Publisher<Trajectory>::SharedPtr pub_traj_;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_debug_;
+};
+
+}  // namespace autoware::frenet_shift_planner
+
+#endif  // AUTOWARE__FRENET_SHIFT_PLANNER__FRENET_SHIFT_PLANNER_NODE_HPP_

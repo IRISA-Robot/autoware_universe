@@ -1,0 +1,1017 @@
+// Copyright 2026 IRISA
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// [NEW-AVOIDANCE 2026-12-11] Lane-driving avoidance by frenet shifts of the behavior path.
+//
+// The algorithm is the stuck-recovery "always" frenet follower
+// (StuckRecoverySupervisorNode::update_reference_following, branch feat/recovery-always), moved
+// to where path_optimizer / path_sampler sit: path in, trajectory out, so that
+// motion_velocity_planner (obstacle_stop, AEB v2, cruise) still judges what is driven.  In
+// recovery-always mode that trajectory bypassed those modules and a person was hit (2026-12-11).
+//
+// Every cycle the reference path is shifted sideways by quintic d(s) candidates -- from where
+// the robot is (offset d0, slope d0') to a target offset over a transition length, then held --
+// and every candidate's whole footprint is checked against the obstacle points and the objects'
+// whole shapes.  The cheapest candidate that is free over the horizon is driven; a side once
+// committed to costs extra to leave, a shift in hand is kept unless a new one is clearly cheaper.
+// Replanned from the robot every cycle: the path comes back as soon as an obstacle is gone and
+// changes as soon as one moves.  When nothing gets through, the candidate that gets furthest is
+// driven with a stop short of what blocks it; the stuck supervisor (mode recovery) takes it from
+// there with A*.
+//
+// Differences from the recovery version: obstacles come straight from the planning pointcloud
+// (the cloud obstacle_stop uses) instead of the recovery costmap, the walls are the behavior
+// path's drivable bounds, the velocity is the behavior path's (stop lines, slow zones) capped only
+// in front of a blockage, and the rest of the path beyond the horizon is appended so that the
+// trajectory does not end -- and the velocity smoother does not plan a stop -- at the horizon.
+
+#include "autoware/frenet_shift_planner/frenet_shift_planner_node.hpp"
+
+#include <autoware_utils/math/normalization.hpp>
+#include <autoware_vehicle_info_utils/vehicle_info_utils.hpp>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <tf2/utils.h>
+
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+
+#include <boost/geometry/algorithms/disjoint.hpp>
+
+#include <lanelet2_core/LaneletMap.h>
+#include <lanelet2_core/geometry/Lanelet.h>
+#include <lanelet2_core/geometry/Polygon.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <iomanip>
+#include <limits>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace autoware::frenet_shift_planner
+{
+namespace
+{
+double dist2d(const geometry_msgs::msg::Pose & a, const geometry_msgs::msg::Pose & b)
+{
+  return std::hypot(a.position.x - b.position.x, a.position.y - b.position.y);
+}
+
+geometry_msgs::msg::Pose shifted(const geometry_msgs::msg::Pose & r, const double d, const double dd)
+{
+  const double ry = tf2::getYaw(r.orientation);
+  geometry_msgs::msg::Pose p = r;
+  p.position.x = r.position.x - std::sin(ry) * d;
+  p.position.y = r.position.y + std::cos(ry) * d;
+  const double yaw = ry + std::atan(dd);
+  p.orientation.x = 0.0;
+  p.orientation.y = 0.0;
+  p.orientation.z = std::sin(yaw * 0.5);
+  p.orientation.w = std::cos(yaw * 0.5);
+  return p;
+}
+
+bool point_in_polygon(
+  const std::vector<std::pair<double, double>> & poly, const double x, const double y)
+{
+  bool in = false;
+  for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++) {
+    const auto & a = poly[i];
+    const auto & b = poly[j];
+    if (
+      (a.second > y) != (b.second > y) &&
+      x < (b.first - a.first) * (y - a.second) / (b.second - a.second) + a.first) {
+      in = !in;
+    }
+  }
+  return in;
+}
+}  // namespace
+
+FrenetShiftPlannerNode::FrenetShiftPlannerNode(const rclcpp::NodeOptions & options)
+: Node("frenet_shift_planner", options), route_handler_()
+{
+  p_.lookahead_m = declare_parameter<double>("lookahead_m", p_.lookahead_m);
+  p_.max_offset_m = declare_parameter<double>("max_offset_m", p_.max_offset_m);
+  p_.offset_step_m = declare_parameter<double>("offset_step_m", p_.offset_step_m);
+  p_.lengths_m = declare_parameter<std::vector<double>>("lengths_m", p_.lengths_m);
+  p_.max_curvature = declare_parameter<double>("max_curvature", p_.max_curvature);
+  p_.max_lateral_accel = declare_parameter<double>("max_lateral_accel", p_.max_lateral_accel);
+  p_.max_heading_rad = declare_parameter<double>("max_heading_rad", p_.max_heading_rad);
+  p_.margin_m = declare_parameter<double>("margin_m", p_.margin_m);
+  p_.narrow_margin_m = declare_parameter<double>("narrow_margin_m", p_.narrow_margin_m);
+  p_.wall_margin_m = declare_parameter<double>("wall_margin_m", p_.wall_margin_m);
+  p_.stop_gap_m = declare_parameter<double>("stop_gap_m", p_.stop_gap_m);
+  p_.stop_decel = declare_parameter<double>("stop_decel", p_.stop_decel);
+  p_.w_offset = declare_parameter<double>("w_offset", p_.w_offset);
+  p_.w_change = declare_parameter<double>("w_change", p_.w_change);
+  p_.w_length = declare_parameter<double>("w_length", p_.w_length);
+  p_.commit_dist_m = declare_parameter<double>("commit_dist_m", p_.commit_dist_m);
+  p_.w_side_flip = declare_parameter<double>("w_side_flip", p_.w_side_flip);
+  p_.switch_margin = declare_parameter<double>("switch_margin", p_.switch_margin);
+  p_.disable_tag_ramp_m = declare_parameter<double>("disable_tag_ramp_m", p_.disable_tag_ramp_m);
+  p_.crossing_max_lookahead_m =
+    declare_parameter<double>("crossing_max_lookahead_m", p_.crossing_max_lookahead_m);
+  p_.back_length_m = declare_parameter<double>("back_length_m", p_.back_length_m);
+  p_.side_release_push_m = declare_parameter<double>("side_release_push_m", p_.side_release_push_m);
+  p_.replan_deviation_m = declare_parameter<double>("replan_deviation_m", p_.replan_deviation_m);
+  p_.grid_resolution = declare_parameter<double>("grid_resolution", p_.grid_resolution);
+  p_.points_min_z = declare_parameter<double>("points_min_z", p_.points_min_z);
+  p_.points_max_z = declare_parameter<double>("points_max_z", p_.points_max_z);
+  p_.pointcloud_timeout_sec =
+    declare_parameter<double>("pointcloud_timeout_sec", p_.pointcloud_timeout_sec);
+  p_.objects_timeout_sec = declare_parameter<double>("objects_timeout_sec", p_.objects_timeout_sec);
+
+  const auto vehicle_info = autoware::vehicle_info_utils::VehicleInfoUtils(*this).getVehicleInfo();
+  vehicle_width_m_ = vehicle_info.vehicle_width_m;
+  base_to_front_m_ = vehicle_info.max_longitudinal_offset_m;
+  base_to_rear_m_ = vehicle_info.rear_overhang_m;
+
+  tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
+  tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+
+  sub_odom_ = create_subscription<nav_msgs::msg::Odometry>(
+    "~/input/odometry", rclcpp::QoS{1},
+    [this](const nav_msgs::msg::Odometry::ConstSharedPtr msg) { odom_ = msg; });
+  sub_objects_ = create_subscription<autoware_perception_msgs::msg::PredictedObjects>(
+    "~/input/objects", rclcpp::QoS{1},
+    [this](const autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr msg) {
+      objects_ = msg;
+      objects_at_ = now();
+    });
+  sub_pointcloud_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+    "~/input/pointcloud", rclcpp::SensorDataQoS().keep_last(1),
+    std::bind(&FrenetShiftPlannerNode::on_pointcloud, this, std::placeholders::_1));
+  sub_map_ = create_subscription<autoware_map_msgs::msg::LaneletMapBin>(
+    "~/input/vector_map", rclcpp::QoS{1}.transient_local(),
+    [this](const autoware_map_msgs::msg::LaneletMapBin::ConstSharedPtr msg) {
+      route_handler_.setMap(*msg);
+      map_ready_ = true;
+      if (route_) {
+        route_handler_.setRoute(*route_);
+      }
+    });
+  sub_route_ = create_subscription<autoware_planning_msgs::msg::LaneletRoute>(
+    "~/input/route", rclcpp::QoS{1}.transient_local(),
+    [this](const autoware_planning_msgs::msg::LaneletRoute::ConstSharedPtr msg) {
+      route_ = msg;
+      if (map_ready_) {
+        route_handler_.setRoute(*msg);
+      }
+      reset_state();
+    });
+  sub_path_ = create_subscription<Path>(
+    "~/input/path", rclcpp::QoS{1},
+    std::bind(&FrenetShiftPlannerNode::on_path, this, std::placeholders::_1));
+
+  pub_traj_ = create_publisher<Trajectory>("~/output/path", rclcpp::QoS{1});
+  pub_debug_ = create_publisher<visualization_msgs::msg::MarkerArray>("~/debug/markers", 1);
+}
+
+void FrenetShiftPlannerNode::reset_state()
+{
+  target_d_ = 0.0;
+  side_ = 0;
+  prev_plan_.clear();
+}
+
+void FrenetShiftPlannerNode::on_pointcloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
+{
+  if (!odom_) {
+    return;
+  }
+  geometry_msgs::msg::TransformStamped tf_msg;
+  try {
+    tf_msg = tf_buffer_->lookupTransform(
+      "map", msg->header.frame_id, msg->header.stamp, rclcpp::Duration::from_seconds(0.0));
+  } catch (const tf2::TransformException &) {
+    try {
+      tf_msg = tf_buffer_->lookupTransform("map", msg->header.frame_id, tf2::TimePointZero);
+    } catch (const tf2::TransformException & e) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "[frenet] no tf: %s", e.what());
+      return;
+    }
+  }
+  tf2::Transform tf;
+  tf2::fromMsg(tf_msg.transform, tf);
+
+  auto g = std::make_shared<PointsGrid>();
+  g->res = std::max(0.02, p_.grid_resolution);
+  const double reach = p_.lookahead_m + 5.0;
+  g->x0 = odom_->pose.pose.position.x - reach;
+  g->y0 = odom_->pose.pose.position.y - reach;
+  g->width = g->height = static_cast<int>(std::ceil(2.0 * reach / g->res));
+  g->cells.assign(static_cast<size_t>(g->width) * g->height, 0);
+  g->stamp = msg->header.stamp;
+
+  // Height window only where z is height above the ground: the cloud in base_link.
+  const bool filter_z = msg->header.frame_id == "base_link";
+  sensor_msgs::PointCloud2ConstIterator<float> it_x(*msg, "x");
+  sensor_msgs::PointCloud2ConstIterator<float> it_y(*msg, "y");
+  sensor_msgs::PointCloud2ConstIterator<float> it_z(*msg, "z");
+  for (; it_x != it_x.end(); ++it_x, ++it_y, ++it_z) {
+    if (!std::isfinite(*it_x) || !std::isfinite(*it_y) || !std::isfinite(*it_z)) {
+      continue;
+    }
+    if (filter_z && (*it_z < p_.points_min_z || *it_z > p_.points_max_z)) {
+      continue;
+    }
+    const tf2::Vector3 q = tf * tf2::Vector3(*it_x, *it_y, *it_z);
+    const int c = static_cast<int>((q.x() - g->x0) / g->res);
+    const int r = static_cast<int>((q.y() - g->y0) / g->res);
+    if (q.x() < g->x0 || q.y() < g->y0 || c >= g->width || r >= g->height) {
+      continue;
+    }
+    g->cells[static_cast<size_t>(r) * g->width + c] = 1;
+  }
+  grid_ = g;
+}
+
+FrenetShiftPlannerNode::Trajectory FrenetShiftPlannerNode::pass_through(
+  const Path & path, const double offset) const
+{
+  Trajectory traj;
+  traj.header = path.header;
+  for (const auto & pp : path.points) {
+    TrajectoryPoint tp;
+    tp.pose = std::abs(offset) > 1e-6 ? shifted(pp.pose, offset, 0.0) : pp.pose;
+    if (std::abs(offset) > 1e-6) {
+      tp.pose.orientation = pp.pose.orientation;
+    }
+    tp.longitudinal_velocity_mps = pp.longitudinal_velocity_mps;
+    tp.lateral_velocity_mps = pp.lateral_velocity_mps;
+    tp.heading_rate_rps = pp.heading_rate_rps;
+    traj.points.push_back(tp);
+  }
+  return traj;
+}
+
+void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
+{
+  const auto t_start = std::chrono::steady_clock::now();
+  if (!odom_ || msg->points.size() < 2) {
+    return;
+  }
+  const auto now = this->now();
+  const auto & path = msg->points;
+
+  // Backward path (reverse_lane_follow: yaw = direction of travel, negative velocity): pass it
+  // through as it is -- the same rule path_optimizer uses on GAMA.
+  for (const auto & pp : path) {
+    if (std::abs(pp.longitudinal_velocity_mps) > 1e-3) {
+      if (pp.longitudinal_velocity_mps < 0.0) {
+        reset_state();
+        RCLCPP_INFO_THROTTLE(
+          get_logger(), *get_clock(), 5000, "[frenet] backward path: passed through unshifted");
+        pub_traj_->publish(pass_through(*msg, 0.0));
+        return;
+      }
+      break;
+    }
+  }
+
+  // Nearest path point to the robot.
+  size_t nearest = 0;
+  {
+    double best = std::numeric_limits<double>::max();
+    for (size_t i = 0; i < path.size(); ++i) {
+      const double d = dist2d(path[i].pose, odom_->pose.pose);
+      if (d < best) {
+        best = d;
+        nearest = i;
+      }
+    }
+  }
+  const auto & base = path[nearest].pose;
+  const double base_yaw = tf2::getYaw(base.orientation);
+  const double ex = odom_->pose.pose.position.x - base.position.x;
+  const double ey = odom_->pose.pose.position.y - base.position.y;
+  const double d0 = -std::sin(base_yaw) * ex + std::cos(base_yaw) * ey;  // left positive
+  const double heading =
+    autoware_utils::normalize_radian(tf2::getYaw(odom_->pose.pose.orientation) - base_yaw);
+  // Only a robot really off the path gets it unshifted: a sharp heading (after a stop and a tight
+  // shift) is planned from with the heading clamped -- passing the path through unshifted there
+  // made the trajectory jump sideways and the controller swing out of the lane (sim 2026-12-11).
+  if (std::abs(d0) > p_.max_offset_m + 0.3) {
+    reset_state();
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 2000,
+      "[frenet] robot too far off the path for a shift (%.2f m, %.2f rad): path unshifted", d0,
+      heading);
+    pub_traj_->publish(pass_through(*msg, 0.0));
+    return;
+  }
+  const double dd0 = std::tan(std::clamp(heading, -p_.max_heading_rad, p_.max_heading_rad));
+
+  // Where the shifts start: on the previous plan at the robot (offset and slope), as long as the
+  // robot is on it -- planned from the robot's own pose every cycle, a steering overshoot became
+  // the next plan and grew (sim 2026-12-11: 2.2 m out of the lane).  The candidates are still
+  // rebuilt every cycle; only their start is the plan's, so the controller keeps an error to fix.
+  double ps_d = d0;
+  double ps_dd = dd0;
+  if (prev_plan_.size() >= 2) {
+    size_t j = 0;
+    double best_dist = std::numeric_limits<double>::max();
+    for (size_t k = 0; k < prev_plan_.size(); ++k) {
+      const double dist = std::hypot(prev_plan_[k].x - base.position.x, prev_plan_[k].y - base.position.y);
+      if (dist < best_dist) {
+        best_dist = dist;
+        j = k;
+      }
+    }
+    if (best_dist < 0.5 && std::abs(prev_plan_[j].d - d0) < p_.replan_deviation_m) {
+      ps_d = prev_plan_[j].d;
+      ps_dd = prev_plan_[j].dd;
+    }
+  }
+
+  // Lanelet tags under a point (route lanelets only).
+  const auto map = map_ready_ ? route_handler_.getLaneletMapPtr() : nullptr;
+  const bool have_route = map && route_handler_.isHandlerReady();
+  const auto tag_at = [&](const double x, const double y, const auto & has_tag) {
+    if (!have_route) {
+      return false;
+    }
+    const lanelet::BasicPoint2d q(x, y);
+    const lanelet::BoundingBox2d bbox(
+      lanelet::BasicPoint2d(x - 0.05, y - 0.05), lanelet::BasicPoint2d(x + 0.05, y + 0.05));
+    for (const auto & ll : map->laneletLayer.search(bbox)) {
+      if (
+        has_tag(ll) && route_handler_.isRouteLanelet(ll) &&
+        !boost::geometry::disjoint(q, ll.polygon2d().basicPolygon())) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto disable_tag = [](const lanelet::ConstLanelet & ll) {
+    return ll.attributeOr("disable_frenet", false);
+  };
+  // On a pre_road_crossing / road_crossing lanelet the horizon reaches past the end of the
+  // crossing, so a shift is chosen against every vehicle on it and held across it.
+  const auto crossing_tag = [](const lanelet::ConstLanelet & ll) {
+    return ll.attributeOr("pre_road_crossing", false) || ll.attributeOr("road_crossing", false);
+  };
+  double lookahead = p_.lookahead_m;
+  double crossing_end = -1.0;
+  if (tag_at(odom_->pose.pose.position.x, odom_->pose.pose.position.y, crossing_tag)) {
+    constexpr double kGapTolerance = 1.5;
+    double acc = 0.0;
+    double last = -1.0;
+    double out_since = -1.0;
+    for (size_t i = nearest; i < path.size(); ++i) {
+      if (i > nearest) {
+        acc += dist2d(path[i - 1].pose, path[i].pose);
+      }
+      if (acc > p_.crossing_max_lookahead_m) {
+        break;
+      }
+      if (acc - last < 0.25) {
+        continue;
+      }
+      last = acc;
+      const auto & r = path[i].pose.position;
+      if (tag_at(r.x, r.y, crossing_tag)) {
+        out_since = -1.0;
+        continue;
+      }
+      if (out_since < 0.0) {
+        out_since = acc;
+      }
+      if (acc - out_since >= kGapTolerance) {
+        crossing_end = out_since;
+        break;
+      }
+    }
+    if (crossing_end < 0.0 && out_since >= 0.0) {
+      crossing_end = out_since;
+    }
+    if (crossing_end < 0.0) {
+      crossing_end = std::min(acc, p_.crossing_max_lookahead_m);
+    }
+    lookahead = std::max(lookahead, crossing_end + base_to_front_m_ + base_to_rear_m_);
+  }
+  if ((crossing_end >= 0.0) != on_crossing_) {
+    on_crossing_ = crossing_end >= 0.0;
+    RCLCPP_INFO(
+      get_logger(), "[frenet] %s", on_crossing_ ? "on a road crossing: horizon to its end"
+                                                : "off the road crossing: horizon back to normal");
+  }
+
+  // Reference from the robot forward, with arc lengths.
+  std::vector<size_t> idx;
+  std::vector<double> arc;
+  {
+    double acc = 0.0;
+    for (size_t i = nearest; i < path.size(); ++i) {
+      if (i > nearest) {
+        acc += dist2d(path[i - 1].pose, path[i].pose);
+      }
+      if (acc > lookahead) {
+        break;
+      }
+      idx.push_back(i);
+      arc.push_back(acc);
+    }
+  }
+  if (idx.size() < 3) {
+    // The end of the path (the goal): nothing to shift.
+    reset_state();
+    pub_traj_->publish(pass_through(*msg, 0.0));
+    return;
+  }
+  const double horizon = arc.back();
+
+  // disable_frenet, per path point: those points keep d = 0, a shift eases back before them.
+  std::vector<char> locked(idx.size(), 0);
+  {
+    double last = -1.0;
+    bool cur = false;
+    for (size_t k = 0; k < idx.size(); ++k) {
+      if (k == 0 || k + 1 == idx.size() || arc[k] - last >= 0.2) {
+        last = arc[k];
+        const auto & r = path[idx[k]].pose.position;
+        cur = tag_at(r.x, r.y, disable_tag);
+      }
+      locked[k] = cur ? 1 : 0;
+    }
+    if (tag_at(odom_->pose.pose.position.x, odom_->pose.pose.position.y, disable_tag)) {
+      locked[0] = 1;
+    }
+  }
+  std::vector<std::pair<double, double>> zones;
+  for (size_t k = 0; k < idx.size(); ++k) {
+    if (!locked[k]) {
+      continue;
+    }
+    if (zones.empty() || k == 0 || !locked[k - 1]) {
+      zones.emplace_back(arc[k], arc[k]);
+    }
+    zones.back().second = arc[k];
+  }
+  const bool robot_locked = locked[0] != 0;
+  if (!zones.empty() != locked_logged_) {
+    locked_logged_ = !zones.empty();
+    RCLCPP_INFO(
+      get_logger(), "[frenet] %s",
+      locked_logged_ ? "disable_frenet stretch on the path: no shift on it"
+                     : "no disable_frenet stretch ahead any more");
+  }
+
+  struct Candidate
+  {
+    double target{0.0};
+    double length{0.0};
+    std::vector<geometry_msgs::msg::Pose> poses;
+    std::vector<double> s;
+    std::vector<double> d;
+    double free_until{0.0};
+    bool fully_free{false};
+    bool wall_ok{true};
+    double cost{0.0};
+  };
+
+  // Sharper shifts the slower the robot goes, capped by the steering.
+  const double speed_now = std::abs(odom_->twist.twist.linear.x);
+  const double max_curvature = std::min(
+    p_.max_curvature, p_.max_lateral_accel / std::max(0.3 * 0.3, speed_now * speed_now));
+  const auto quintic = [&](
+                         const double target, const double T, std::vector<double> & d,
+                         std::vector<double> & dd) {
+    const double D = target - ps_d;
+    const double c3 = (20.0 * D - 12.0 * ps_dd * T) / (2.0 * T * T * T);
+    const double c4 = (-30.0 * D + 16.0 * ps_dd * T) / (2.0 * T * T * T * T);
+    const double c5 = (12.0 * D - 6.0 * ps_dd * T) / (2.0 * T * T * T * T * T);
+    double max_curv = 0.0;
+    d.assign(idx.size(), target);
+    dd.assign(idx.size(), 0.0);
+    for (size_t k = 0; k < idx.size(); ++k) {
+      const double x = arc[k];
+      if (x < T) {
+        d[k] = ps_d + ps_dd * x + c3 * x * x * x + c4 * x * x * x * x + c5 * x * x * x * x * x;
+        dd[k] = ps_dd + 3.0 * c3 * x * x + 4.0 * c4 * x * x * x + 5.0 * c5 * x * x * x * x;
+        const double ddd = 6.0 * c3 * x + 12.0 * c4 * x * x + 20.0 * c5 * x * x * x;
+        max_curv = std::max(max_curv, std::abs(ddd));
+      }
+    }
+    return max_curv;
+  };
+  std::vector<double> lock_d;
+  std::vector<double> lock_dd;
+  if (!zones.empty()) {
+    std::vector<double> lengths = p_.lengths_m;
+    lengths.push_back(0.8);
+    std::sort(lengths.begin(), lengths.end());
+    double chosen = -1.0;
+    for (const double cap : {max_curvature, p_.max_curvature}) {
+      for (const double L : lengths) {
+        if (L < 0.5 || chosen > 0.0) {
+          continue;
+        }
+        std::vector<double> d;
+        std::vector<double> dd;
+        if (quintic(0.0, L, d, dd) <= cap) {
+          chosen = L;
+        }
+      }
+    }
+    if (chosen < 0.0) {
+      chosen = lengths.front();
+    }
+    quintic(0.0, chosen, lock_d, lock_dd);
+  }
+  const double ramp = std::max(0.3, p_.disable_tag_ramp_m);
+  const auto smooth = [](double x) {
+    x = std::clamp(x, 0.0, 1.0);
+    return x * x * x * (10.0 - 15.0 * x + 6.0 * x * x);
+  };
+  const auto shift_weight = [&](const double s) {
+    double w = 1.0;
+    for (const auto & [a, b] : zones) {
+      if (s >= a - 1e-6 && s <= b + 1e-6) {
+        return 0.0;
+      }
+      if (s < a) {
+        const double L = std::min(ramp, a);
+        w = std::min(w, L > 1e-3 ? smooth((a - s) / L) : 0.0);
+      } else {
+        w = std::min(w, smooth((s - b) / ramp));
+      }
+    }
+    return w;
+  };
+  const auto build = [&](const double target, const double length, Candidate & c) {
+    c.target = target;
+    c.length = length;
+    std::vector<double> dv;
+    std::vector<double> ddv;
+    const double max_curv = quintic(target, length, dv, ddv);
+    if (!zones.empty()) {
+      for (size_t k = 0; k < idx.size(); ++k) {
+        const double w = shift_weight(arc[k]);
+        dv[k] = w * dv[k] + (1.0 - w) * lock_d[k];
+      }
+      for (size_t k = 1; k < idx.size(); ++k) {
+        const size_t a = k - 1;
+        const size_t b = std::min(k + 1, idx.size() - 1);
+        const double ds = arc[b] - arc[a];
+        ddv[k] = ds > 1e-6 ? (dv[b] - dv[a]) / ds : ddv[k - 1];
+      }
+    }
+    for (size_t k = 0; k < idx.size(); ++k) {
+      c.poses.push_back(shifted(path[idx[k]].pose, dv[k], ddv[k]));
+      c.s.push_back(arc[k]);
+      c.d.push_back(dv[k]);
+    }
+    return max_curv <= max_curvature;
+  };
+
+  // Obstacles: the planning pointcloud (fresh) and the perceived objects as whole shapes.
+  const auto grid = grid_;
+  const bool grid_ok =
+    grid && (now - grid->stamp).seconds() <= p_.pointcloud_timeout_sec &&
+    (now - grid->stamp).seconds() >= -1.0;
+  if (!grid_ok) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 2000,
+      "[frenet] no fresh obstacle pointcloud: shifts judged on objects only");
+  }
+  struct ObjShape
+  {
+    double cx, cy, c, s;
+    double hl, hw;
+    double r;
+    std::vector<std::pair<double, double>> poly;
+  };
+  std::vector<ObjShape> objs;
+  if (
+    objects_ && (now - objects_at_).seconds() <= p_.objects_timeout_sec &&
+    (objects_->header.frame_id == "map" || objects_->header.frame_id.empty())) {
+    for (const auto & o : objects_->objects) {
+      const auto & op = o.kinematics.initial_pose_with_covariance.pose;
+      if (
+        std::hypot(
+          op.position.x - odom_->pose.pose.position.x,
+          op.position.y - odom_->pose.pose.position.y) > lookahead + 5.0) {
+        continue;
+      }
+      ObjShape sh;
+      const double yaw = tf2::getYaw(op.orientation);
+      sh.cx = op.position.x;
+      sh.cy = op.position.y;
+      sh.c = std::cos(yaw);
+      sh.s = std::sin(yaw);
+      sh.hl = o.shape.dimensions.x * 0.5;
+      sh.hw = o.shape.dimensions.y * 0.5;
+      sh.r = -1.0;
+      if (o.shape.type == autoware_perception_msgs::msg::Shape::CYLINDER) {
+        sh.r = o.shape.dimensions.x * 0.5;
+      } else if (o.shape.type == autoware_perception_msgs::msg::Shape::POLYGON) {
+        for (const auto & q : o.shape.footprint.points) {
+          sh.poly.emplace_back(q.x, q.y);
+        }
+        if (sh.poly.size() < 3) {
+          continue;
+        }
+      }
+      objs.push_back(std::move(sh));
+    }
+  }
+  const auto point_in_object = [&](const double x, const double y) {
+    for (const auto & o : objs) {
+      const double dx = x - o.cx;
+      const double dy = y - o.cy;
+      if (o.r > 0.0) {
+        if (dx * dx + dy * dy <= o.r * o.r) {
+          return true;
+        }
+        continue;
+      }
+      const double lx = o.c * dx + o.s * dy;
+      const double ly = -o.s * dx + o.c * dy;
+      if (o.poly.empty()) {
+        if (std::abs(lx) <= o.hl && std::abs(ly) <= o.hw) {
+          return true;
+        }
+        continue;
+      }
+      if (point_in_polygon(o.poly, lx, ly)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  // Walls: the drivable area of the behavior path (its left and right bounds).
+  std::vector<std::pair<double, double>> drivable;
+  for (const auto & q : msg->left_bound) {
+    drivable.emplace_back(q.x, q.y);
+  }
+  for (auto it = msg->right_bound.rbegin(); it != msg->right_bound.rend(); ++it) {
+    drivable.emplace_back(it->x, it->y);
+  }
+  const bool have_walls = msg->left_bound.size() >= 2 && msg->right_bound.size() >= 2;
+
+  const double step = std::max(0.05, std::min(0.1, grid ? grid->res : 0.1));
+  // An obstacle in the footprint (grown by `margin`) at pose p.
+  const auto footprint_hits = [&](const geometry_msgs::msg::Pose & p, const double margin) {
+    const double yaw = tf2::getYaw(p.orientation);
+    const double cy = std::cos(yaw);
+    const double sy = std::sin(yaw);
+    const double hw = vehicle_width_m_ * 0.5 + margin;
+    const double front = base_to_front_m_ + margin;
+    const double rear = base_to_rear_m_ + margin;
+    for (double lon = -rear; lon <= front + 1e-6; lon += step) {
+      for (double lat = -hw; lat <= hw + 1e-6; lat += step) {
+        const double x = p.position.x + cy * lon - sy * lat;
+        const double y = p.position.y + sy * lon + cy * lat;
+        if (grid_ok && grid->occupied(x, y)) {
+          return true;
+        }
+        if (!objs.empty() && point_in_object(x, y)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  // The footprint (grown by wall_margin) leaves the drivable area at pose p.
+  const auto leaves_lane = [&](const geometry_msgs::msg::Pose & p) {
+    if (!have_walls) {
+      return false;
+    }
+    const double yaw = tf2::getYaw(p.orientation);
+    const double cy = std::cos(yaw);
+    const double sy = std::sin(yaw);
+    const double hw = vehicle_width_m_ * 0.5 + p_.wall_margin_m;
+    const double front = base_to_front_m_ + p_.wall_margin_m;
+    const double rear = base_to_rear_m_ + p_.wall_margin_m;
+    const auto out = [&](const double lon, const double lat) {
+      return !point_in_polygon(
+        drivable, p.position.x + cy * lon - sy * lat, p.position.y + sy * lon + cy * lat);
+    };
+    for (double lon = -rear; lon <= front + 1e-6; lon += 0.2) {
+      if (out(lon, hw) || out(lon, -hw)) {
+        return true;
+      }
+    }
+    return out(front, 0.0) || out(-rear, 0.0);
+  };
+  const auto check = [&](Candidate & c, const double margin) {
+    c.free_until = horizon;
+    c.fully_free = true;
+    c.wall_ok = true;
+    const bool trusted = std::abs(c.target) < 1e-6;
+    double last_checked = -1.0;
+    for (size_t k = 0; k < c.poses.size(); ++k) {
+      if (c.s[k] < 0.3) {
+        continue;  // the ground the robot already stands on
+      }
+      if (k + 1 < c.poses.size() && c.s[k] - last_checked < 0.5) {
+        continue;  // the footprint is ~1.2 m long: every 0.5 m covers the path
+      }
+      last_checked = c.s[k];
+      if (c.fully_free && footprint_hits(c.poses[k], margin)) {
+        c.free_until = c.s[k];
+        c.fully_free = false;
+      }
+      if (!trusted && !locked[k] && c.s[k] <= c.free_until && leaves_lane(c.poses[k])) {
+        c.wall_ok = false;
+        return;
+      }
+      if (!c.fully_free) {
+        return;
+      }
+    }
+  };
+  const auto side_of = [](const double t) { return t > 0.05 ? 1 : (t < -0.05 ? -1 : 0); };
+
+  // How far the path itself is free: an obstacle close enough to commit to a side for?
+  bool commit_ok = false;
+  for (auto it = p_.lengths_m.rbegin(); it != p_.lengths_m.rend(); ++it) {
+    Candidate probe;
+    if (*it < 0.5 || !build(0.0, std::min(*it, std::max(horizon, 0.5)), probe)) {
+      continue;
+    }
+    check(probe, p_.margin_m);
+    const double commit_dist =
+      crossing_end >= 0.0 ? std::max(p_.commit_dist_m, horizon) : p_.commit_dist_m;
+    commit_ok = !probe.fully_free && probe.free_until <= commit_dist;
+    break;
+  }
+  if (robot_locked) {
+    side_ = 0;
+  }
+  if (!commit_ok && side_ != 0 && std::abs(d0) < 0.15) {
+    side_ = 0;
+  }
+
+  std::vector<Candidate> candidates;
+  const double ostep = std::max(0.05, p_.offset_step_m);
+  const int n_side = static_cast<int>(std::round(p_.max_offset_m / ostep));
+  for (int j = -n_side; j <= n_side; ++j) {
+    const double target = j * ostep;
+    for (const double length : p_.lengths_m) {
+      if (length < 0.5) {
+        continue;
+      }
+      Candidate c;
+      if (!build(target, std::min(length, std::max(horizon, 0.5)), c)) {
+        continue;
+      }
+      check(c, p_.margin_m);
+      c.cost = p_.w_offset * std::abs(target) + p_.w_change * std::abs(target - target_d_) +
+               p_.w_length / length;
+      candidates.push_back(std::move(c));
+    }
+  }
+  // The side committed to is only kept while the obstacle stays off it: when the cheapest clear
+  // shift on that side lies further out than the shift in hand, the obstacle is pushing into the
+  // side being passed on (it moves along with the robot) -- the side is released so that the path
+  // can come back to the original path or cross over, instead of following it out to the lane bound.
+  if (side_ != 0) {
+    const Candidate * same = nullptr;
+    for (const auto & c : candidates) {
+      if (
+        c.fully_free && c.wall_ok && side_of(c.target) == side_ && (!same || c.cost < same->cost)) {
+        same = &c;
+      }
+    }
+    if (!same || std::abs(same->target) > std::abs(target_d_) + p_.side_release_push_m) {
+      RCLCPP_INFO(
+        get_logger(), "[frenet] obstacle moving into the %s side: side released",
+        side_ > 0 ? "left" : "right");
+      side_ = 0;
+    }
+  }
+  if (side_ != 0 && commit_ok) {
+    for (auto & c : candidates) {
+      if (side_of(c.target) == -side_) {
+        c.cost += p_.w_side_flip;
+      }
+    }
+  }
+  // A narrow place: nothing free at the comfort margin -- judge again at the narrow margin.
+  if (std::none_of(candidates.begin(), candidates.end(), [](const auto & c) {
+        return c.fully_free && c.wall_ok;
+      })) {
+    for (auto & c : candidates) {
+      check(c, p_.narrow_margin_m);
+    }
+  }
+  const Candidate * best = nullptr;
+  for (const auto & c : candidates) {
+    if (c.fully_free && c.wall_ok && (!best || c.cost < best->cost)) {
+      best = &c;
+    }
+  }
+  // Keep the shift in hand while it is clear; easing back toward the path is always allowed.
+  if (best && std::abs(best->target - target_d_) > 1e-3) {
+    const Candidate * current = nullptr;
+    for (const auto & c : candidates) {
+      if (
+        c.fully_free && c.wall_ok && std::abs(c.target - target_d_) < 1e-3 &&
+        (!current || c.cost < current->cost)) {
+        current = &c;
+      }
+    }
+    const bool easing_back = side_of(best->target) != -side_of(target_d_) &&
+                             std::abs(best->target) < std::abs(target_d_);
+    if (current && !easing_back && best->cost + p_.switch_margin > current->cost) {
+      best = current;
+    }
+  }
+  const bool fully_free = best != nullptr;
+  if (!best) {
+    std::ostringstream why;
+    why << std::fixed << std::setprecision(2);
+    for (int j = -n_side; j <= n_side; j += 2) {
+      const double t = j * ostep;
+      const Candidate * b = nullptr;
+      for (const auto & c : candidates) {
+        if (std::abs(c.target - t) < 1e-3 && (!b || c.free_until > b->free_until)) {
+          b = &c;
+        }
+      }
+      if (b) {
+        why << " " << t << ":" << b->free_until << (b->wall_ok ? "" : "W");
+      }
+    }
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 1000,
+      "[frenet] no shift is clear (horizon %.1f m, %zu objects); free_until per offset:%s",
+      horizon, objs.size(), why.str().c_str());
+    for (const auto & c : candidates) {
+      if (!c.wall_ok) {
+        continue;
+      }
+      if (
+        !best || c.free_until > best->free_until + 0.25 ||
+        (std::abs(c.free_until - best->free_until) <= 0.25 && c.cost < best->cost)) {
+        best = &c;
+      }
+    }
+  }
+  Candidate fallback;
+  if (!best) {
+    // Every shift leaves the lane (or none is buildable): the path itself, stopped short.
+    build(0.0, std::max(0.5, std::min(p_.lengths_m.back(), std::max(horizon, 0.5))), fallback);
+    check(fallback, p_.margin_m);
+    best = &fallback;
+  }
+  if (!fully_free != blocked_logged_) {
+    blocked_logged_ = !fully_free;
+    RCLCPP_INFO(
+      get_logger(), "[frenet] %s", blocked_logged_ ? "blocked ahead: stopping short"
+                                                   : "a shift is clear again");
+  }
+  const double stop_at = best->free_until - p_.stop_gap_m;
+  if (std::abs(best->target - target_d_) > 1e-3) {
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 500, "[frenet] shift %.2f m over %.1f m (robot at %.2f m)%s",
+      best->target, best->length, d0, fully_free ? "" : " -- blocked ahead, stopping short");
+  }
+  target_d_ = best->target;
+  prev_plan_.clear();
+  for (size_t k = 0; k < best->poses.size(); ++k) {
+    const size_t a = k > 0 ? k - 1 : k;
+    const size_t b = std::min(k + 1, best->poses.size() - 1);
+    const double ds = best->s[b] - best->s[a];
+    const auto & r = path[idx[k]].pose.position;
+    prev_plan_.push_back({r.x, r.y, best->d[k], ds > 1e-6 ? (best->d[b] - best->d[a]) / ds : 0.0});
+  }
+  // Blocked: the fallback is a stop, not a pass -- it does not commit a side (it flip-flopped).
+  if (fully_free && side_of(best->target) != 0 && commit_ok) {
+    if (side_ != side_of(best->target)) {
+      RCLCPP_INFO(
+        get_logger(), "[frenet] passing on the %s", best->target > 0.0 ? "left" : "right");
+    }
+    side_ = side_of(best->target);
+  } else if (side_ != 0 && std::abs(d0) < 0.15) {
+    side_ = 0;
+  }
+
+  // Output: a few metres of the path behind the robot (at its offset), the chosen shift, then
+  // the rest of the path held at the shift's end offset.  Velocities are the behavior path's,
+  // capped into the stop when blocked.
+  Trajectory traj;
+  traj.header = msg->header;
+  const double decel = std::max(0.1, p_.stop_decel);
+  const auto vel_at = [&](const size_t i, const double s) {
+    double v = path[i].longitudinal_velocity_mps;
+    if (!fully_free) {
+      v = s > stop_at ? 0.0 : std::min(v, std::sqrt(2.0 * decel * std::max(0.0, stop_at - s)));
+    }
+    return v;
+  };
+  {
+    size_t first = nearest;
+    double back = 0.0;
+    while (first > 0 && back < p_.back_length_m) {
+      back += dist2d(path[first - 1].pose, path[first].pose);
+      --first;
+    }
+    for (size_t i = first; i < nearest; ++i) {
+      TrajectoryPoint tp;
+      tp.pose = shifted(path[i].pose, ps_d, 0.0);
+      tp.longitudinal_velocity_mps = vel_at(i, 0.0);
+      traj.points.push_back(tp);
+    }
+  }
+  for (size_t k = 0; k < best->poses.size(); ++k) {
+    TrajectoryPoint tp;
+    tp.pose = best->poses[k];
+    tp.longitudinal_velocity_mps = static_cast<float>(vel_at(idx[k], best->s[k]));
+    traj.points.push_back(tp);
+  }
+  {
+    const double d_end = best->d.empty() ? 0.0 : best->d.back();
+    double s = best->s.empty() ? 0.0 : best->s.back();
+    for (size_t i = idx.back() + 1; i < path.size(); ++i) {
+      s += dist2d(path[i - 1].pose, path[i].pose);
+      TrajectoryPoint tp;
+      tp.pose = shifted(path[i].pose, d_end, 0.0);
+      tp.longitudinal_velocity_mps = static_cast<float>(vel_at(i, s));
+      traj.points.push_back(tp);
+    }
+  }
+  pub_traj_->publish(traj);
+
+  std::optional<geometry_msgs::msg::Pose> stop_pose;
+  if (!fully_free) {
+    for (size_t k = 0; k < best->poses.size(); ++k) {
+      if (best->s[k] >= stop_at) {
+        stop_pose = best->poses[k];
+        break;
+      }
+    }
+  }
+  publish_debug(traj, fully_free, stop_pose);
+
+  const double ms =
+    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+  if (ms > 80.0) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 5000, "[frenet] cycle took %.0f ms (%zu candidates)", ms,
+      candidates.size());
+  }
+}
+
+void FrenetShiftPlannerNode::publish_debug(
+  const Trajectory & traj, const bool free, const std::optional<geometry_msgs::msg::Pose> stop)
+{
+  if (pub_debug_->get_subscription_count() == 0) {
+    return;
+  }
+  visualization_msgs::msg::MarkerArray arr;
+  visualization_msgs::msg::Marker line;
+  line.header = traj.header;
+  line.ns = "frenet_path";
+  line.id = 0;
+  line.type = visualization_msgs::msg::Marker::LINE_STRIP;
+  line.action = visualization_msgs::msg::Marker::ADD;
+  line.scale.x = 0.08;
+  line.color.a = 0.9;
+  line.color.r = free ? 0.1 : 1.0;
+  line.color.g = free ? 0.9 : 0.2;
+  line.color.b = 0.2;
+  line.pose.orientation.w = 1.0;
+  for (const auto & p : traj.points) {
+    line.points.push_back(p.pose.position);
+  }
+  arr.markers.push_back(line);
+  visualization_msgs::msg::Marker wall;
+  wall.header = traj.header;
+  wall.ns = "frenet_stop";
+  wall.id = 0;
+  wall.type = visualization_msgs::msg::Marker::CUBE;
+  wall.action = stop ? visualization_msgs::msg::Marker::ADD : visualization_msgs::msg::Marker::DELETE;
+  if (stop) {
+    wall.pose = *stop;
+    wall.scale.x = 0.1;
+    wall.scale.y = vehicle_width_m_ + 0.4;
+    wall.scale.z = 1.0;
+    wall.color.a = 0.6;
+    wall.color.r = 1.0;
+  }
+  arr.markers.push_back(wall);
+  pub_debug_->publish(arr);
+}
+
+}  // namespace autoware::frenet_shift_planner
+
+#include <rclcpp_components/register_node_macro.hpp>
+RCLCPP_COMPONENTS_REGISTER_NODE(autoware::frenet_shift_planner::FrenetShiftPlannerNode)
