@@ -45,6 +45,7 @@
 
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 
+#include <boost/geometry/algorithms/covered_by.hpp>
 #include <boost/geometry/algorithms/disjoint.hpp>
 
 #include <lanelet2_core/LaneletMap.h>
@@ -114,6 +115,7 @@ FrenetShiftPlannerNode::FrenetShiftPlannerNode(const rclcpp::NodeOptions & optio
   p_.max_heading_rad = declare_parameter<double>("max_heading_rad", p_.max_heading_rad);
   p_.margin_m = declare_parameter<double>("margin_m", p_.margin_m);
   p_.narrow_margin_m = declare_parameter<double>("narrow_margin_m", p_.narrow_margin_m);
+  p_.hold_margin_m = declare_parameter<double>("hold_margin_m", p_.hold_margin_m);
   p_.wall_margin_m = declare_parameter<double>("wall_margin_m", p_.wall_margin_m);
   p_.stop_gap_m = declare_parameter<double>("stop_gap_m", p_.stop_gap_m);
   p_.stop_decel = declare_parameter<double>("stop_decel", p_.stop_decel);
@@ -212,13 +214,15 @@ void FrenetShiftPlannerNode::on_pointcloud(const sensor_msgs::msg::PointCloud2::
   tf2::fromMsg(tf_msg.transform, tf);
 
   auto g = std::make_shared<PointsGrid>();
-  g->res = std::max(0.02, p_.grid_resolution);
+  const double voxel = std::max(0.02, p_.grid_resolution);
   const double reach = p_.lookahead_m + 5.0;
   g->x0 = odom_->pose.pose.position.x - reach;
   g->y0 = odom_->pose.pose.position.y - reach;
-  g->width = g->height = static_cast<int>(std::ceil(2.0 * reach / g->res));
-  g->cells.assign(static_cast<size_t>(g->width) * g->height, 0);
+  g->width = g->height = static_cast<int>(std::ceil(2.0 * reach / g->bucket));
+  g->buckets.assign(static_cast<size_t>(g->width) * g->height, {});
   g->stamp = msg->header.stamp;
+  const int vn = static_cast<int>(std::ceil(2.0 * reach / voxel));
+  std::vector<uint8_t> seen(static_cast<size_t>(vn) * vn, 0);
 
   // Height window only where z is height above the ground: the cloud in base_link.
   const bool filter_z = msg->header.frame_id == "base_link";
@@ -233,12 +237,23 @@ void FrenetShiftPlannerNode::on_pointcloud(const sensor_msgs::msg::PointCloud2::
       continue;
     }
     const tf2::Vector3 q = tf * tf2::Vector3(*it_x, *it_y, *it_z);
-    const int c = static_cast<int>((q.x() - g->x0) / g->res);
-    const int r = static_cast<int>((q.y() - g->y0) / g->res);
-    if (q.x() < g->x0 || q.y() < g->y0 || c >= g->width || r >= g->height) {
+    if (q.x() < g->x0 || q.y() < g->y0) {
       continue;
     }
-    g->cells[static_cast<size_t>(r) * g->width + c] = 1;
+    const int vc = static_cast<int>((q.x() - g->x0) / voxel);
+    const int vr = static_cast<int>((q.y() - g->y0) / voxel);
+    if (vc >= vn || vr >= vn) {
+      continue;
+    }
+    auto & v = seen[static_cast<size_t>(vr) * vn + vc];
+    if (v) {
+      continue;  // a point within a voxel of one kept already
+    }
+    v = 1;
+    const int c = std::min(g->width - 1, static_cast<int>((q.x() - g->x0) / g->bucket));
+    const int r = std::min(g->height - 1, static_cast<int>((q.y() - g->y0) / g->bucket));
+    g->buckets[static_cast<size_t>(r) * g->width + c].emplace_back(
+      static_cast<float>(q.x()), static_cast<float>(q.y()));
   }
   grid_ = g;
 }
@@ -365,6 +380,9 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
   };
   // On a pre_road_crossing / road_crossing lanelet the horizon reaches past the end of the
   // crossing, so a shift is chosen against every vehicle on it and held across it.
+  const auto locked_at = [&](const geometry_msgs::msg::Point & r) {
+    return tag_at(r.x, r.y, disable_tag);
+  };
   const auto crossing_tag = [](const lanelet::ConstLanelet & ll) {
     return ll.attributeOr("pre_road_crossing", false) || ll.attributeOr("road_crossing", false);
   };
@@ -599,6 +617,7 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     double r;
     std::vector<std::pair<double, double>> poly;
     double reach{0.0};  // radius around (cx, cy) that holds the whole shape
+    std::vector<std::pair<double, double>> world;  // outline in map (box / polygon)
   };
   std::vector<ObjShape> objs;
   if (
@@ -631,6 +650,15 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
           continue;
         }
       }
+      if (sh.r <= 0.0) {
+        std::vector<std::pair<double, double>> local = sh.poly;
+        if (local.empty()) {
+          local = {{sh.hl, sh.hw}, {-sh.hl, sh.hw}, {-sh.hl, -sh.hw}, {sh.hl, -sh.hw}};
+        }
+        for (const auto & [lx, ly] : local) {
+          sh.world.emplace_back(sh.cx + sh.c * lx - sh.s * ly, sh.cy + sh.s * lx + sh.c * ly);
+        }
+      }
       sh.reach = sh.r > 0.0 ? sh.r : std::hypot(sh.hl, sh.hw);
       for (const auto & [px, py] : sh.poly) {
         sh.reach = std::max(sh.reach, std::hypot(px, py));
@@ -638,34 +666,7 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
       objs.push_back(std::move(sh));
     }
   }
-  // Only the objects within reach of the footprint at a pose are tested point by point (robot log
-  // 2026-12-11: 25 objects x every footprint sample took up to 106 ms per cycle).
-  std::vector<const ObjShape *> near_objs;
-  const auto point_in_object = [&](const double x, const double y) {
-    for (const auto * op : near_objs) {
-      const auto & o = *op;
-      const double dx = x - o.cx;
-      const double dy = y - o.cy;
-      if (o.r > 0.0) {
-        if (dx * dx + dy * dy <= o.r * o.r) {
-          return true;
-        }
-        continue;
-      }
-      const double lx = o.c * dx + o.s * dy;
-      const double ly = -o.s * dx + o.c * dy;
-      if (o.poly.empty()) {
-        if (std::abs(lx) <= o.hl && std::abs(ly) <= o.hw) {
-          return true;
-        }
-        continue;
-      }
-      if (point_in_polygon(o.poly, lx, ly)) {
-        return true;
-      }
-    }
-    return false;
-  };
+
   // Walls: the drivable area of the behavior path (its left and right bounds).
   std::vector<std::pair<double, double>> drivable;
   for (const auto & q : msg->left_bound) {
@@ -674,39 +675,159 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
   for (auto it = msg->right_bound.rbegin(); it != msg->right_bound.rend(); ++it) {
     drivable.emplace_back(it->x, it->y);
   }
-  const bool have_walls = msg->left_bound.size() >= 2 && msg->right_bound.size() >= 2;
+  // Walls, preferably: the route lanelets the path runs on, as polygons -- the drivable area of
+  // the behavior path is widened on curves by its dynamic expansion, past the lanelets.
+  std::vector<lanelet::BasicPolygon2d> lane_polys;
+  if (have_route) {
+    std::vector<lanelet::Id> seen;
+    double last = -1e9;
+    double acc = 0.0;
+    for (size_t i = 0; i < path.size(); ++i) {
+      if (i > 0) {
+        acc += dist2d(path[i - 1].pose, path[i].pose);
+      }
+      if (i + 1 < path.size() && acc - last < 0.5) {
+        continue;
+      }
+      last = acc;
+      const auto & r = path[i].pose.position;
+      const lanelet::BasicPoint2d q(r.x, r.y);
+      const lanelet::BoundingBox2d bbox(
+        lanelet::BasicPoint2d(r.x - 0.05, r.y - 0.05), lanelet::BasicPoint2d(r.x + 0.05, r.y + 0.05));
+      for (const auto & ll : map->laneletLayer.search(bbox)) {
+        if (std::find(seen.begin(), seen.end(), ll.id()) != seen.end()) {
+          continue;
+        }
+        if (!route_handler_.isRouteLanelet(ll)) {
+          continue;
+        }
+        auto poly = ll.polygon2d().basicPolygon();
+        if (!boost::geometry::covered_by(q, poly)) {
+          continue;
+        }
+        seen.push_back(ll.id());
+        lane_polys.push_back(std::move(poly));
+      }
+    }
+  }
+  const bool use_lanelets = !lane_polys.empty();
+  const bool have_walls =
+    use_lanelets || (msg->left_bound.size() >= 2 && msg->right_bound.size() >= 2);
+  const auto inside_walls = [&](const double x, const double y) {
+    if (use_lanelets) {
+      const lanelet::BasicPoint2d q(x, y);
+      for (const auto & poly : lane_polys) {
+        if (boost::geometry::covered_by(q, poly)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return point_in_polygon(drivable, x, y);
+  };
 
-  const double step = std::max(0.05, std::min(0.1, grid ? grid->res : 0.1));
-  // An obstacle in the footprint (grown by `margin`) at pose p.
+  // Exact distances: point -> footprint rectangle, outline -> outline.
+  const auto seg_dist = [](
+                          const double px, const double py, const double ax, const double ay,
+                          const double bx, const double by) {
+    const double vx = bx - ax;
+    const double vy = by - ay;
+    const double l2 = vx * vx + vy * vy;
+    const double t = l2 > 1e-12 ? std::clamp(((px - ax) * vx + (py - ay) * vy) / l2, 0.0, 1.0) : 0.0;
+    return std::hypot(px - (ax + t * vx), py - (ay + t * vy));
+  };
+  const auto segs_cross = [](
+                            const std::pair<double, double> & a, const std::pair<double, double> & b,
+                            const std::pair<double, double> & c, const std::pair<double, double> & d) {
+    const auto orient = [](const auto & p, const auto & q, const auto & r) {
+      return (q.first - p.first) * (r.second - p.second) - (q.second - p.second) * (r.first - p.first);
+    };
+    const double o1 = orient(a, b, c);
+    const double o2 = orient(a, b, d);
+    const double o3 = orient(c, d, a);
+    const double o4 = orient(c, d, b);
+    return ((o1 > 0) != (o2 > 0)) && ((o3 > 0) != (o4 > 0));
+  };
+  const auto poly_dist = [&](
+                           const std::vector<std::pair<double, double>> & A,
+                           const std::vector<std::pair<double, double>> & B) {
+    for (size_t i = 0; i < A.size(); ++i) {
+      for (size_t j = 0; j < B.size(); ++j) {
+        if (segs_cross(A[i], A[(i + 1) % A.size()], B[j], B[(j + 1) % B.size()])) {
+          return 0.0;
+        }
+      }
+    }
+    if (point_in_polygon(B, A[0].first, A[0].second) || point_in_polygon(A, B[0].first, B[0].second)) {
+      return 0.0;
+    }
+    double d = std::numeric_limits<double>::max();
+    for (size_t i = 0; i < A.size(); ++i) {
+      for (size_t j = 0; j < B.size(); ++j) {
+        const auto & b0 = B[j];
+        const auto & b1 = B[(j + 1) % B.size()];
+        const auto & a0 = A[i];
+        const auto & a1 = A[(i + 1) % A.size()];
+        d = std::min(d, seg_dist(a0.first, a0.second, b0.first, b0.second, b1.first, b1.second));
+        d = std::min(d, seg_dist(b0.first, b0.second, a0.first, a0.second, a1.first, a1.second));
+      }
+    }
+    return d;
+  };
+  // An obstacle closer than `margin` to the footprint at pose p.
   const auto footprint_hits = [&](const geometry_msgs::msg::Pose & p, const double margin) {
     const double yaw = tf2::getYaw(p.orientation);
     const double cy = std::cos(yaw);
     const double sy = std::sin(yaw);
-    const double hw = vehicle_width_m_ * 0.5 + margin;
-    const double front = base_to_front_m_ + margin;
-    const double rear = base_to_rear_m_ + margin;
-    near_objs.clear();
-    {
-      const double fc = 0.5 * (front - rear);
-      const double fx = p.position.x + cy * fc;
-      const double fy = p.position.y + sy * fc;
-      const double fr = std::hypot(0.5 * (front + rear), hw);
-      for (const auto & o : objs) {
-        if (std::hypot(o.cx - fx, o.cy - fy) <= fr + o.reach) {
-          near_objs.push_back(&o);
-        }
-      }
+    const double hw = vehicle_width_m_ * 0.5;
+    const double front = base_to_front_m_;
+    const double rear = base_to_rear_m_;
+    std::vector<std::pair<double, double>> fp;
+    for (const auto & [lon, lat] : std::initializer_list<std::pair<double, double>>{
+           {front, hw}, {-rear, hw}, {-rear, -hw}, {front, -hw}}) {
+      fp.emplace_back(p.position.x + cy * lon - sy * lat, p.position.y + sy * lon + cy * lat);
     }
-    for (double lon = -rear; lon <= front + 1e-6; lon += step) {
-      for (double lat = -hw; lat <= hw + 1e-6; lat += step) {
-        const double x = p.position.x + cy * lon - sy * lat;
-        const double y = p.position.y + sy * lon + cy * lat;
-        if (grid_ok && grid->occupied(x, y)) {
+    double xmin = fp[0].first, xmax = xmin, ymin = fp[0].second, ymax = ymin;
+    for (const auto & [x, y] : fp) {
+      xmin = std::min(xmin, x);
+      xmax = std::max(xmax, x);
+      ymin = std::min(ymin, y);
+      ymax = std::max(ymax, y);
+    }
+    const double m2 = margin * margin;
+    if (
+      grid_ok && grid->any_in(
+                   xmin - margin, ymin - margin, xmax + margin, ymax + margin,
+                   [&](const float fx, const float fy) {
+                     const double dx = fx - p.position.x;
+                     const double dy = fy - p.position.y;
+                     const double lon = cy * dx + sy * dy;
+                     const double lat = -sy * dx + cy * dy;
+                     const double ex = std::max({-rear - lon, 0.0, lon - front});
+                     const double ey = std::max(std::abs(lat) - hw, 0.0);
+                     return ex * ex + ey * ey < m2;
+                   })) {
+      return true;
+    }
+    const double fcx = 0.5 * (xmin + xmax);
+    const double fcy = 0.5 * (ymin + ymax);
+    const double fr = 0.5 * std::hypot(xmax - xmin, ymax - ymin);
+    for (const auto & o : objs) {
+      if (std::hypot(o.cx - fcx, o.cy - fcy) > fr + o.reach + margin) {
+        continue;
+      }
+      if (o.r > 0.0) {
+        const double lon = cy * (o.cx - p.position.x) + sy * (o.cy - p.position.y);
+        const double lat = -sy * (o.cx - p.position.x) + cy * (o.cy - p.position.y);
+        const double ex = std::max({-rear - lon, 0.0, lon - front});
+        const double ey = std::max(std::abs(lat) - hw, 0.0);
+        if (std::hypot(ex, ey) < o.r + margin) {
           return true;
         }
-        if (!near_objs.empty() && point_in_object(x, y)) {
-          return true;
-        }
+        continue;
+      }
+      if (poly_dist(fp, o.world) < margin) {
+        return true;
       }
     }
     return false;
@@ -723,17 +844,32 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     const double front = base_to_front_m_ + p_.wall_margin_m;
     const double rear = base_to_rear_m_ + p_.wall_margin_m;
     const auto out = [&](const double lon, const double lat) {
-      return !point_in_polygon(
-        drivable, p.position.x + cy * lon - sy * lat, p.position.y + sy * lon + cy * lat);
+      return !inside_walls(p.position.x + cy * lon - sy * lat, p.position.y + sy * lon + cy * lat);
     };
-    for (double lon = -rear; lon <= front + 1e-6; lon += 0.2) {
+    // The whole outline, corners included, every <= 0.1 m.
+    constexpr double kEdgeStep = 0.1;
+    const int n_lon = std::max(1, static_cast<int>(std::ceil((front + rear) / kEdgeStep)));
+    for (int i = 0; i <= n_lon; ++i) {
+      const double lon = -rear + (front + rear) * i / n_lon;
       if (out(lon, hw) || out(lon, -hw)) {
         return true;
       }
     }
-    return out(front, 0.0) || out(-rear, 0.0);
+    const int n_lat = std::max(1, static_cast<int>(std::ceil(2.0 * hw / kEdgeStep)));
+    for (int i = 1; i < n_lat; ++i) {
+      const double lat = -hw + 2.0 * hw * i / n_lat;
+      if (out(front, lat) || out(-rear, lat)) {
+        return true;
+      }
+    }
+    return false;
   };
-  const auto check = [&](Candidate & c, const double margin) {
+  const auto check = [&](Candidate & c, const double margin_new) {
+    // The shift in hand holds down to hold_margin_m: object noise does not flip it to blocked
+    // and back (sim big_car7: stop-go).  A new shift needs the full margin.
+    const double margin = std::abs(c.target - target_d_) < 1e-3
+                            ? std::max(std::min(margin_new, p_.hold_margin_m), p_.narrow_margin_m)
+                            : margin_new;
     c.free_until = horizon;
     c.fully_free = true;
     c.wall_ok = true;
@@ -978,12 +1114,43 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     traj.points.push_back(tp);
   }
   {
+    // The tail beyond the horizon is held at the shift's end offset -- and eased back to the path
+    // before the first place where that offset would leave the lane.
     const double d_end = best->d.empty() ? 0.0 : best->d.back();
-    double s = best->s.empty() ? 0.0 : best->s.back();
+    const double s0 = best->s.empty() ? 0.0 : best->s.back();
+    std::vector<double> tail_s;
+    {
+      double acc = s0;
+      for (size_t i = idx.back() + 1; i < path.size(); ++i) {
+        acc += dist2d(path[i - 1].pose, path[i].pose);
+        tail_s.push_back(acc);
+      }
+    }
+    double tail_out = std::numeric_limits<double>::max();
+    if (std::abs(d_end) > 1e-3) {
+      double last = -1e9;
+      for (size_t k = 0; k < tail_s.size(); ++k) {
+        if (k + 1 < tail_s.size() && tail_s[k] - last < 0.5) {
+          continue;
+        }
+        last = tail_s[k];
+        const size_t i = idx.back() + 1 + k;
+        if (!locked_at(path[i].pose.position) && !leaves_lane(shifted(path[i].pose, d_end, 0.0))) {
+          continue;
+        }
+        tail_out = tail_s[k];
+        break;
+      }
+    }
     for (size_t i = idx.back() + 1; i < path.size(); ++i) {
-      s += dist2d(path[i - 1].pose, path[i].pose);
+      const double s = tail_s[i - idx.back() - 1];
+      double d_tail = d_end;
+      if (tail_out < std::numeric_limits<double>::max()) {
+        const double L = std::max(0.3, std::min(ramp, tail_out - s0));
+        d_tail = d_end * smooth((tail_out - s) / L);
+      }
       TrajectoryPoint tp;
-      tp.pose = shifted(path[i].pose, d_end, 0.0);
+      tp.pose = shifted(path[i].pose, d_tail, 0.0);
       tp.longitudinal_velocity_mps = static_cast<float>(vel_at(i, s));
       traj.points.push_back(tp);
     }

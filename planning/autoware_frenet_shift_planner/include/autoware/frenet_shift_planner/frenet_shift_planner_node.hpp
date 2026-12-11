@@ -52,6 +52,7 @@ struct Params
   double max_heading_rad{0.6};
   double margin_m{0.2};
   double narrow_margin_m{0.12};
+  double hold_margin_m{0.15};  // the shift in hand stays clear down to this margin (new ones need margin_m)
   double wall_margin_m{0.0};
   double stop_gap_m{0.5};
   double stop_decel{0.8};
@@ -75,27 +76,35 @@ struct Params
 };
 
 /// Obstacle points of the latest pointcloud, rasterised in the map frame around the robot.
+// Obstacle points around the robot in map, deduplicated on a fine voxel and bucketed for lookup:
+// the footprint test measures the exact distance to every point near it (a plain occupancy grid
+// grew the obstacles by up to a cell: a 0.2 m margin was 0.25-0.3 m, sim 2026-12-11).
 struct PointsGrid
 {
   double x0{0.0};
   double y0{0.0};
-  double res{0.1};
+  double bucket{0.5};
   int width{0};
   int height{0};
-  std::vector<uint8_t> cells;
+  std::vector<std::vector<std::pair<float, float>>> buckets;
   rclcpp::Time stamp;
-  bool contains(const double x, const double y) const
+  template <class F>
+  bool any_in(const double xmin, const double ymin, const double xmax, const double ymax, F && f) const
   {
-    return x >= x0 && y >= y0 && x < x0 + width * res && y < y0 + height * res;
-  }
-  bool occupied(const double x, const double y) const
-  {
-    const int c = static_cast<int>((x - x0) / res);
-    const int r = static_cast<int>((y - y0) / res);
-    if (x < x0 || y < y0 || c >= width || r >= height) {
-      return false;
+    const int c0 = std::max(0, static_cast<int>(std::floor((xmin - x0) / bucket)));
+    const int r0 = std::max(0, static_cast<int>(std::floor((ymin - y0) / bucket)));
+    const int c1 = std::min(width - 1, static_cast<int>(std::floor((xmax - x0) / bucket)));
+    const int r1 = std::min(height - 1, static_cast<int>(std::floor((ymax - y0) / bucket)));
+    for (int r = r0; r <= r1; ++r) {
+      for (int c = c0; c <= c1; ++c) {
+        for (const auto & q : buckets[static_cast<size_t>(r) * width + c]) {
+          if (f(q.first, q.second)) {
+            return true;
+          }
+        }
+      }
     }
-    return cells[static_cast<size_t>(r) * width + c] != 0;
+    return false;
   }
 };
 
