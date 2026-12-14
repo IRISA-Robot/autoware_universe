@@ -388,7 +388,34 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
   };
   double lookahead = p_.lookahead_m;
   double crossing_end = -1.0;
-  if (tag_at(odom_->pose.pose.position.x, odom_->pose.pose.position.y, crossing_tag)) {
+  // [CROSSING-HORIZON 2026-12-14] Triggered by the PATH, not by where base_link stands: a robot
+  // waiting at a stop line just before the pre (or with only its bumper on it) must already
+  // see the whole crossing.  The first crossing-tagged path point within the normal lookahead
+  // switches the extension on; the crossing ends where the path has left the crossing lanelets
+  // for kGapTolerance.
+  double crossing_entry = -1.0;
+  {
+    double acc = 0.0;
+    double last = -1.0;
+    for (size_t i = nearest; i < path.size(); ++i) {
+      if (i > nearest) {
+        acc += dist2d(path[i - 1].pose, path[i].pose);
+      }
+      if (acc > p_.lookahead_m) {
+        break;
+      }
+      if (i > nearest && i + 1 < path.size() && acc - last < 0.25) {
+        continue;
+      }
+      last = acc;
+      const auto & r = path[i].pose.position;
+      if (tag_at(r.x, r.y, crossing_tag)) {
+        crossing_entry = acc;
+        break;
+      }
+    }
+  }
+  if (crossing_entry >= 0.0) {
     constexpr double kGapTolerance = 1.5;
     double acc = 0.0;
     double last = -1.0;
@@ -399,6 +426,9 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
       }
       if (acc > p_.crossing_max_lookahead_m) {
         break;
+      }
+      if (acc < crossing_entry - 1e-6) {
+        continue;  // before the crossing: not "out of it"
       }
       if (acc - last < 0.25) {
         continue;
@@ -459,19 +489,14 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
   // disable_frenet, per path point: those points keep d = 0, a shift eases back before them.
   std::vector<char> locked(idx.size(), 0);
   {
-    double last = -1.0;
-    bool cur = false;
+    // Every point is asked (2026-12-14): sampled every 0.2 m, the first point inside a tagged
+    // lanelet could take the answer of the one before it and keep its shift.
     for (size_t k = 0; k < idx.size(); ++k) {
-      if (k == 0 || k + 1 == idx.size() || arc[k] - last >= 0.2) {
-        last = arc[k];
-        const auto & r = path[idx[k]].pose.position;
-        cur = tag_at(r.x, r.y, disable_tag);
-      }
-      locked[k] = cur ? 1 : 0;
+      const auto & r = path[idx[k]].pose.position;
+      locked[k] = tag_at(r.x, r.y, disable_tag) ? 1 : 0;
     }
-    if (tag_at(odom_->pose.pose.position.x, odom_->pose.pose.position.y, disable_tag)) {
-      locked[0] = 1;
-    }
+    // [DISABLE-FRENET-STRICT 2026-12-14] Path points only (user): base_link standing on a tagged
+    // lanelet is not asked about.
   }
   std::vector<std::pair<double, double>> zones;
   for (size_t k = 0; k < idx.size(); ++k) {
@@ -504,6 +529,9 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     bool wall_ok{true};
     double cost{0.0};
     std::string blocker;  // what stopped it (source, map position, clearance)
+    // Arc length from which this path cannot be driven: getting back to d = 0 before a
+    // disable_frenet stretch needs more curvature than allowed.  The robot stops before it.
+    double kink_at{std::numeric_limits<double>::infinity()};
   };
 
   // Sharper shifts the slower the robot goes, capped by the steering.
@@ -582,9 +610,44 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     std::vector<double> ddv;
     const double max_curv = quintic(target, length, dv, ddv);
     if (!zones.empty()) {
+      // [DISABLE-FRENET-STRICT 2026-12-14] Every point of a disable_frenet stretch is exactly
+      // d = 0; the way back to 0 (the ramp) lies OUTSIDE it, before it.  Only a stretch the path
+      // starts in (the robot already on it, shifted) cannot be 0 at once: there d follows the
+      // quickest drivable return, lock_d.
+      // A candidate does not come back out of the first stretch ahead: from its start on, d = 0.
+      // What lies beyond is planned once the robot is on the stretch (start_locked); held to
+      // the far side, a shift for an obstacle before a pre had to fit the crossing and the
+      // lanelet after it as well, and none did (sim 2026-12-14, prefer_lateral_ratio 1.1 m).
+      const bool start_locked = locked[0] != 0;
+      double cut = std::numeric_limits<double>::infinity();
+      for (size_t z = start_locked ? 1 : 0; z < zones.size(); ++z) {
+        cut = zones[z].first;
+        break;
+      }
       for (size_t k = 0; k < idx.size(); ++k) {
-        const double w = shift_weight(arc[k]);
-        dv[k] = w * dv[k] + (1.0 - w) * lock_d[k];
+        const bool in_first_zone = start_locked && arc[k] <= zones.front().second + 1e-6;
+        if (arc[k] >= cut - 1e-6 || (locked[k] && !in_first_zone)) {
+          dv[k] = 0.0;
+          continue;
+        }
+        const double base = start_locked ? lock_d[k] : 0.0;
+        const double w = in_first_zone ? 0.0 : shift_weight(arc[k]);
+        dv[k] = w * dv[k] + (1.0 - w) * base;
+      }
+      // A return squeezed into a short ramp may be sharper than the robot can drive: that
+      // path is cut there (check() stops the robot before it) instead of kinking into the zone.
+      for (size_t k = 1; k + 1 < idx.size(); ++k) {
+        const double h1 = arc[k] - arc[k - 1];
+        const double h2 = arc[k + 1] - arc[k];
+        if (h1 < 1e-3 || h2 < 1e-3 || arc[k] < 0.3) {
+          continue;
+        }
+        const double d2 =
+          2.0 * (h1 * dv[k + 1] - (h1 + h2) * dv[k] + h2 * dv[k - 1]) / (h1 * h2 * (h1 + h2));
+        if (std::abs(d2) > 1.1 * p_.max_curvature) {
+          c.kink_at = arc[k - 1];
+          break;
+        }
       }
       for (size_t k = 1; k < idx.size(); ++k) {
         const size_t a = k - 1;
@@ -598,7 +661,7 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
       c.s.push_back(arc[k]);
       c.d.push_back(dv[k]);
     }
-    return max_curv <= max_curvature;
+    return max_curv <= max_curvature && !std::isfinite(c.kink_at);
   };
 
   // Obstacles: the planning pointcloud (fresh) and the perceived objects as whole shapes.
@@ -879,6 +942,55 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     }
     return false;
   };
+  // [WALL-EASE 2026-12-14] A shift is held at its offset to the end of the horizon.  When that
+  // held offset leaves the lane only well after the shift is complete -- the path itself swings
+  // over there (prefer_lateral_ratio right after a crossing: 1.5 m, sim 2026-12-14) -- the shift
+  // eases back to 0 before that place instead of the whole candidate being thrown away; its
+  // obstacles are then checked on the eased shape.  A shift that leaves the lane while shifting
+  // is still refused.
+  const auto ease_before_wall = [&](Candidate & c) {
+    if (std::abs(c.target) < 1e-6 || c.poses.size() < 3) {
+      return;
+    }
+    double wall_s = -1.0;
+    double last = -1e9;
+    for (size_t k = 0; k < c.poses.size(); ++k) {
+      if (c.s[k] < c.length + 0.5 || locked[k]) {
+        continue;
+      }
+      if (k + 1 < c.poses.size() && c.s[k] - last < 0.5) {
+        continue;
+      }
+      last = c.s[k];
+      if (leaves_lane(c.poses[k])) {
+        wall_s = c.s[k];
+        break;
+      }
+    }
+    if (wall_s < 0.0) {
+      return;
+    }
+    const double end = wall_s - 0.5;  // back at 0 half a metre before the place
+    const double L = std::min(ramp, end - c.length);
+    if (L < 1.0) {
+      return;  // no room to ease: the wall test refuses it
+    }
+    for (size_t k = 0; k < c.poses.size(); ++k) {
+      if (c.s[k] > end - L) {
+        c.d[k] *= smooth((end - c.s[k]) / L);
+      }
+    }
+    for (size_t k = 0; k < c.poses.size(); ++k) {
+      if (c.s[k] <= end - L - 1e-6) {
+        continue;
+      }
+      const size_t a = k > 0 ? k - 1 : 0;
+      const size_t b = std::min(k + 1, c.poses.size() - 1);
+      const double ds = c.s[b] - c.s[a];
+      const double dd = ds > 1e-6 ? (c.d[b] - c.d[a]) / ds : 0.0;
+      c.poses[k] = shifted(path[idx[k]].pose, c.d[k], dd);
+    }
+  };
   const auto check = [&](Candidate & c, const double margin_new) {
     // The shift in hand holds down to hold_margin_m: object noise does not flip it to blocked
     // and back (sim big_car7: stop-go).  A new shift needs the full margin.
@@ -891,6 +1003,12 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     const bool trusted = std::abs(c.target) < 1e-6;
     double last_checked = -1.0;
     for (size_t k = 0; k < c.poses.size(); ++k) {
+      if (c.fully_free && c.s[k] >= c.kink_at) {
+        c.free_until = c.kink_at;
+        c.fully_free = false;
+        c.blocker = "disable_frenet: no room to be back at d=0 before the tagged lanelet";
+        return;
+      }
       if (c.s[k] < 0.3) {
         continue;  // the ground the robot already stands on
       }
@@ -950,6 +1068,7 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
       if (!build(target, std::min(length, std::max(horizon, 0.5)), c)) {
         continue;
       }
+      ease_before_wall(c);
       check(c, p_.margin_m);
       c.cost = p_.w_offset * std::abs(target) + p_.w_change * std::abs(target - target_d_) +
                p_.w_length / length;
@@ -1133,7 +1252,8 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     }
     for (size_t i = first; i < nearest; ++i) {
       TrajectoryPoint tp;
-      tp.pose = shifted(path[i].pose, ps_d, 0.0);
+      // disable_frenet holds behind the robot too: every point on a tagged lanelet is d = 0.
+      tp.pose = locked_at(path[i].pose.position) ? path[i].pose : shifted(path[i].pose, ps_d, 0.0);
       tp.longitudinal_velocity_mps = vel_at(i, 0.0);
       traj.points.push_back(tp);
     }
@@ -1161,12 +1281,15 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     if (std::abs(d_end) > 1e-3) {
       double last = -1e9;
       for (size_t k = 0; k < tail_s.size(); ++k) {
-        if (k + 1 < tail_s.size() && tail_s[k] - last < 0.5) {
+        const size_t i = idx.back() + 1 + k;
+        // disable_frenet: every point (a 0.5 m stride let the first ~0.5 m of a pre keep the
+        // shift, sim 2026-12-14); the lane test may skip.
+        const bool locked_here = locked_at(path[i].pose.position);
+        if (!locked_here && k + 1 < tail_s.size() && tail_s[k] - last < 0.5) {
           continue;
         }
         last = tail_s[k];
-        const size_t i = idx.back() + 1 + k;
-        if (!locked_at(path[i].pose.position) && !leaves_lane(shifted(path[i].pose, d_end, 0.0))) {
+        if (!locked_here && !leaves_lane(shifted(path[i].pose, d_end, 0.0))) {
           continue;
         }
         tail_out = tail_s[k];
