@@ -54,6 +54,9 @@ bool has_footprint_polygon_collision(
 {
   if (constraints.obstacle_polygons.empty() || constraints.ego_footprint.empty()) return false;
   for (auto i = 0UL; i < path.points.size(); ++i) {
+    if (i < path.lengths.size() && path.lengths[i] < constraints.hard.collision_check_start_dist) {
+      continue;
+    }
     const double c = std::cos(path.yaws[i]);
     const double s = std::sin(path.yaws[i]);
     Polygon2d fp;

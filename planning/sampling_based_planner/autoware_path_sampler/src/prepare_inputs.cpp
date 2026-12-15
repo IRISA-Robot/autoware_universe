@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <limits>
 #include <list>
+#include <cmath>
 #include <memory>
 #include <vector>
 
@@ -36,11 +37,13 @@ namespace autoware::path_sampler
 void prepareConstraints(
   autoware::sampler_common::Constraints & constraints, const PredictedObjects & predicted_objects,
   const std::vector<geometry_msgs::msg::Point> & left_bound,
-  const std::vector<geometry_msgs::msg::Point> & right_bound)
+  const std::vector<geometry_msgs::msg::Point> & right_bound, const double max_obstacle_velocity)
 {
+  // [NEW-AVOIDANCE 2026-12-11] was a hardcoded 0.5 m/s: an obstacle being moved (robot test: carried
+  // into the avoidance path) had a tracked speed above it and was ignored, so the path never changed.
   constraints.obstacle_polygons = autoware::sampler_common::MultiPolygon2d();
   for (const auto & o : predicted_objects.objects)
-    if (o.kinematics.initial_twist_with_covariance.twist.linear.x < 0.5)  // TODO(Maxime): param
+    if (std::abs(o.kinematics.initial_twist_with_covariance.twist.linear.x) < max_obstacle_velocity)
       constraints.obstacle_polygons.push_back(autoware_utils::to_polygon2d(o));
   constraints.dynamic_obstacles = {};  // TODO(Maxime): not implemented
 

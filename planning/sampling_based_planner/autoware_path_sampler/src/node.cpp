@@ -88,6 +88,11 @@ PathSampler::PathSampler(const rclcpp::NodeOptions & node_options)
       declare_parameter<double>("constraints.hard.min_distance_from_obstacles");
     params_.constraints.hard.limit_footprint_inside_drivable_area =
       declare_parameter<bool>("constraints.hard.limit_footprint_inside_drivable_area");
+    // [NEW-AVOIDANCE 2026-12-11] objects slower than this are obstacles (upstream: hardcoded 0.5)
+    max_obstacle_velocity_ =
+      declare_parameter<double>("constraints.hard.max_obstacle_velocity", 100.0);
+    params_.constraints.hard.collision_check_start_dist =
+      declare_parameter<double>("constraints.hard.collision_check_start_dist", 0.5);
     params_.constraints.soft.lateral_deviation_weight =
       declare_parameter<double>("constraints.soft.lateral_deviation_weight");
     params_.constraints.soft.length_weight =
@@ -413,6 +418,7 @@ std::vector<TrajectoryPoint> PathSampler::generateTrajectory(const PlannerData &
   const auto & input_traj_points = planner_data.traj_points;
 
   auto generated_traj_points = generateTrajectoryPoints(planner_data);
+  extendWithReference(input_traj_points, generated_traj_points);
 
   copyVelocity(input_traj_points, generated_traj_points, planner_data.ego_pose);
   copyZ(input_traj_points, generated_traj_points);
@@ -420,6 +426,49 @@ std::vector<TrajectoryPoint> PathSampler::generateTrajectory(const PlannerData &
 
   time_keeper_ptr_->toc(__func__, " ");
   return generated_traj_points;
+}
+
+// [NEW-AVOIDANCE 2026-12-11] The sampled path is only target_lengths long (6-15 m).  Published
+// alone, its end is the end of the trajectory, the velocity smoother plans a stop there and caps
+// the speed (sim: 0.52 m/s instead of 1.39 once the path is no longer reused).  Append the rest of
+// the reference path, shifted parallel by the lateral offset of the sampled end so the two join
+// without a step; the next cycle replans from ego anyway.
+void PathSampler::extendWithReference(
+  const std::vector<TrajectoryPoint> & reference, std::vector<TrajectoryPoint> & traj) const
+{
+  if (traj.size() < 2 || reference.size() < 2) return;
+  const auto & end = traj.back().pose;
+  size_t nearest = 0;
+  double best = std::numeric_limits<double>::max();
+  for (size_t i = 0; i < reference.size(); ++i) {
+    const double dx = reference[i].pose.position.x - end.position.x;
+    const double dy = reference[i].pose.position.y - end.position.y;
+    const double d = dx * dx + dy * dy;
+    if (d < best) {
+      best = d;
+      nearest = i;
+    }
+  }
+  const auto & ref = reference[nearest].pose;
+  const double ref_yaw = tf2::getYaw(ref.orientation);
+  // signed lateral offset of the sampled end from the reference (left positive)
+  const double offset = -std::sin(ref_yaw) * (end.position.x - ref.position.x) +
+                        std::cos(ref_yaw) * (end.position.y - ref.position.y);
+  // longitudinal position of the sampled end along the reference at `nearest`
+  const double lon = std::cos(ref_yaw) * (end.position.x - ref.position.x) +
+                     std::sin(ref_yaw) * (end.position.y - ref.position.y);
+  const double min_gap = 0.5 * params_.sampling.resolution;
+  for (size_t i = nearest; i < reference.size(); ++i) {
+    auto p = reference[i];
+    const double yaw = tf2::getYaw(p.pose.orientation);
+    p.pose.position.x -= std::sin(yaw) * offset;
+    p.pose.position.y += std::cos(yaw) * offset;
+    if (i == nearest && lon > -min_gap) continue;  // at or behind the sampled end
+    const double gx = p.pose.position.x - traj.back().pose.position.x;
+    const double gy = p.pose.position.y - traj.back().pose.position.y;
+    if (std::hypot(gx, gy) < min_gap) continue;
+    traj.push_back(p);
+  }
 }
 
 std::vector<autoware::sampler_common::Path> PathSampler::generateCandidatesFromPreviousPath(
@@ -476,6 +525,17 @@ autoware::sampler_common::Path PathSampler::generatePath(const PlannerData & pla
   time_keeper_ptr_->tic(__func__);
   autoware::sampler_common::Path generated_path{};
 
+  // [NEW-AVOIDANCE 2026-12-11] Refresh the obstacles BEFORE the reuse check.  Upstream read them
+  // only after it, so a reused previous path was validated against the obstacles of the last
+  // replan: a new obstacle stayed invisible until ego had driven direct_reuse_distance (2 m), and
+  // once obstacle_stop had stopped ego in front of it ego never drove that far -- the stale path
+  // was returned forever (robot log 2026-12-11 14:11-14:14, 3-4 s holds, "not realtime").
+  if (const auto objects = objects_sub_.take_data()) {
+    prepareConstraints(
+      params_.constraints, *objects, planner_data.left_bound, planner_data.right_bound,
+      max_obstacle_velocity_);
+  }
+
   if (prev_path_ && prev_path_->points.size() > 1) {
     autoware::sampler_common::constraints::checkHardConstraints(*prev_path_, params_.constraints);
     if (prev_path_->constraint_results.isValid()) {
@@ -498,10 +558,6 @@ autoware::sampler_common::Path PathSampler::generatePath(const PlannerData & pla
   current_state.heading = tf2::getYaw(planner_data.ego_pose.orientation);
 
   const auto planning_state = getPlanningState(current_state, path_spline);
-  const auto objects = objects_sub_.take_data();
-  prepareConstraints(
-    params_.constraints, *objects, planner_data.left_bound, planner_data.right_bound);
-
   auto candidate_paths = generateCandidatePaths(planning_state, path_spline, 0.0, params_);
   const auto candidates_from_prev_path =
     generateCandidatesFromPreviousPath(planner_data, path_spline);

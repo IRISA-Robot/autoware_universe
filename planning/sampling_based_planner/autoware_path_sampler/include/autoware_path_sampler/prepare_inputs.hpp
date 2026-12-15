@@ -41,7 +41,8 @@ namespace autoware::path_sampler
 void prepareConstraints(
   autoware::sampler_common::Constraints & constraints, const PredictedObjects & predicted_objects,
   const std::vector<geometry_msgs::msg::Point> & left_bound,
-  const std::vector<geometry_msgs::msg::Point> & right_bound);
+  const std::vector<geometry_msgs::msg::Point> & right_bound,
+  const double max_obstacle_velocity = 0.5);
 /// @brief prepare sampling parameters to generate Frenet paths
 autoware::frenet_planner::SamplingParameters prepareSamplingParameters(
   const autoware::sampler_common::State & initial_state, const double base_length,

@@ -355,6 +355,10 @@ struct Constraints
     double max_curvature;
     double min_dist_from_obstacles;
     bool limit_footprint_inside_drivable_area;
+    // [NEW-AVOIDANCE 2026-12-11] footprints closer than this to the path start are not checked
+    // for collisions: they are where ego already is, and if noise puts ego itself within the
+    // margin every candidate "collides" and the planner locks up.
+    double collision_check_start_dist{0.0};
   } hard{};
   LinearRing2d ego_footprint;
   double ego_width;

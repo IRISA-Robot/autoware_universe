@@ -92,6 +92,9 @@ protected:  // for the static_centerline_generator package
   // only for an all-zero path; keeps the last answer when neither decides.
   bool isPathDrivingForward(const std::vector<autoware_planning_msgs::msg::PathPoint> & points);
   bool is_driving_forward_{true};
+  double max_obstacle_velocity_{100.0};
+  void extendWithReference(
+    const std::vector<TrajectoryPoint> & reference, std::vector<TrajectoryPoint> & traj) const;
   autoware::sampler_common::State getPlanningState(
     autoware::sampler_common::State & state,
     const autoware::sampler_common::transform::Spline2D & path_spline) const;
