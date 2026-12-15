@@ -41,6 +41,7 @@
   <arg name="use_object_filter" description="use object filter"/>
   <arg name="objects_filter_method" description="options: `lanelet_filter` or `position_filter`"/>
   <arg name="use_pointcloud_map" description="use pointcloud map filter"/>
+  <arg name="use_low_obstacle_objects" default="false" description="IRISA: append low_obstacle_filter points inside the route corridor to pointcloud_map_filtered (irisa_low_obstacle_merger), so low obstacles become UNKNOWN clusters"/>
   <arg name="use_detection_by_tracker"/>
   <arg name="use_validator" description="use obstacle_pointcloud based validator"/>
   <arg name="objects_validation_method" description="options: `obstacle_pointcloud` or `occupancy_grid`"/>
@@ -98,6 +99,10 @@
 
   <!-- internal interfaces -->
   <let name="pointcloud_filter/output/pointcloud" value="$(var ns)/pointcloud_map_filtered/pointcloud"/>
+  <!-- IRISA use_low_obstacle_objects: the map filter writes to .../raw and irisa_low_obstacle_merger
+       publishes raw + corridor low-obstacle points under the usual name, for every consumer -->
+  <let name="pointcloud_filter/map_filter_output" value="$(var pointcloud_filter/output/pointcloud)" unless="$(var use_low_obstacle_objects)"/>
+  <let name="pointcloud_filter/map_filter_output" value="$(var ns)/pointcloud_map_filtered/raw" if="$(var use_low_obstacle_objects)"/>
   <let name="lidar_ml_detector/output/objects" value="$(var ns)/$(var lidar_detection_model_type)/objects"/>
   <let name="lidar_ml_detector/output/short_range_objects" value="$(var ns)/$(var lidar_short_range_detection_model_type)/objects"/>
   <let name="lidar_rule_detector/output/cluster_objects" value="$(var ns)/clustering/objects_with_feature"/>
@@ -371,12 +376,18 @@
   <group if="$(var switch/filter/pointcloud)">
     <include file="$(find-pkg-share tier4_perception_launch)/launch/object_recognition/detection/filter/pointcloud_map_filter.launch.py">
       <arg name="input_topic" value="$(var input/obstacle_segmentation/pointcloud)"/>
-      <arg name="output_topic" value="$(var pointcloud_filter/output/pointcloud)"/>
+      <arg name="output_topic" value="$(var pointcloud_filter/map_filter_output)"/>
       <arg name="use_intra_process" value="true"/>
       <arg name="use_multithread" value="true"/>
       <arg name="pointcloud_container_name" value="$(var node/pointcloud_container)"/>
       <arg name="use_pointcloud_map" value="$(var use_pointcloud_map)"/>
     </include>
+    <group if="$(var use_low_obstacle_objects)">
+      <include file="$(find-pkg-share irisa_low_obstacle_merger)/launch/low_obstacle_merger.launch.xml">
+        <arg name="input/map_filtered" value="$(var pointcloud_filter/map_filter_output)"/>
+        <arg name="output/pointcloud" value="$(var pointcloud_filter/output/pointcloud)"/>
+      </include>
+    </group>
   </group>
   <group if="$(var switch/filter/lidar_object)">
     <include file="$(find-pkg-share tier4_perception_launch)/launch/object_recognition/detection/filter/object_validator.launch.xml">
