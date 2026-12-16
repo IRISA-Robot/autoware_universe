@@ -69,6 +69,7 @@ struct Params
     double side_release_time_s{0.5};  // ... for this long on end (not object noise)  // cheapest clear shift on the committed side this much further out: side released
     double replan_deviation_m{0.3};  // robot further than this from the last plan: shifts start at the robot
   double grid_resolution{0.1};
+  bool use_pointcloud{true};  // false: objects only (the obstacle_segmentation cloud is not read)
   double points_min_z{0.05};
   double points_max_z{1.5};
   double pointcloud_timeout_sec{1.0};

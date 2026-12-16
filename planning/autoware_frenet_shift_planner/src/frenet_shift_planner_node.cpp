@@ -133,6 +133,7 @@ FrenetShiftPlannerNode::FrenetShiftPlannerNode(const rclcpp::NodeOptions & optio
   p_.side_release_time_s = declare_parameter<double>("side_release_time_s", p_.side_release_time_s);
   p_.replan_deviation_m = declare_parameter<double>("replan_deviation_m", p_.replan_deviation_m);
   p_.grid_resolution = declare_parameter<double>("grid_resolution", p_.grid_resolution);
+  p_.use_pointcloud = declare_parameter<bool>("use_pointcloud", p_.use_pointcloud);
   p_.points_min_z = declare_parameter<double>("points_min_z", p_.points_min_z);
   p_.points_max_z = declare_parameter<double>("points_max_z", p_.points_max_z);
   p_.pointcloud_timeout_sec =
@@ -156,9 +157,17 @@ FrenetShiftPlannerNode::FrenetShiftPlannerNode(const rclcpp::NodeOptions & optio
       objects_ = msg;
       objects_at_ = now();
     });
-  sub_pointcloud_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-    "~/input/pointcloud", rclcpp::SensorDataQoS().keep_last(1),
-    std::bind(&FrenetShiftPlannerNode::on_pointcloud, this, std::placeholders::_1));
+  // [OBJECTS-ONLY 2026-12-15] use_pointcloud false: not subscribed at all -- ground noise in the
+  // obstacle_segmentation cloud flickered the shift everywhere (robot log 2026-12-14: every one
+  // of 1983 blocks was a cloud point); objects (low obstacles included) are the only input.
+  if (p_.use_pointcloud) {
+    sub_pointcloud_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+      "~/input/pointcloud", rclcpp::SensorDataQoS().keep_last(1),
+      std::bind(&FrenetShiftPlannerNode::on_pointcloud, this, std::placeholders::_1));
+  }
+  RCLCPP_INFO(
+    get_logger(), "[frenet] obstacles from %s",
+    p_.use_pointcloud ? "objects + obstacle pointcloud" : "objects only (pointcloud not read)");
   sub_map_ = create_subscription<autoware_map_msgs::msg::LaneletMapBin>(
     "~/input/vector_map", rclcpp::QoS{1}.transient_local(),
     [this](const autoware_map_msgs::msg::LaneletMapBin::ConstSharedPtr msg) {
@@ -667,9 +676,9 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
   // Obstacles: the planning pointcloud (fresh) and the perceived objects as whole shapes.
   const auto grid = grid_;
   const bool grid_ok =
-    grid && (now - grid->stamp).seconds() <= p_.pointcloud_timeout_sec &&
+    p_.use_pointcloud && grid && (now - grid->stamp).seconds() <= p_.pointcloud_timeout_sec &&
     (now - grid->stamp).seconds() >= -1.0;
-  if (!grid_ok) {
+  if (p_.use_pointcloud && !grid_ok) {
     RCLCPP_WARN_THROTTLE(
       get_logger(), *get_clock(), 2000,
       "[frenet] no fresh obstacle pointcloud: shifts judged on objects only");
