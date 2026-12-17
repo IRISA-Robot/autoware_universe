@@ -74,6 +74,7 @@ struct Params
   double points_max_z{1.5};
   double pointcloud_timeout_sec{1.0};
   double objects_timeout_sec{1.0};
+  bool enable_reverse{true};  // false: a backward path is passed through unshifted (as before)
 };
 
 /// Obstacle points of the latest pointcloud, rasterised in the map frame around the robot.
@@ -142,6 +143,7 @@ private:
   int side_{0};
   std::optional<rclcpp::Time> pushed_since_;
   bool on_crossing_{false};
+  int last_dir_{1};  // travel direction of the last path: +1 forward, -1 backward
   bool locked_logged_{false};
   bool blocked_logged_{false};
 

@@ -72,6 +72,18 @@ double dist2d(const geometry_msgs::msg::Pose & a, const geometry_msgs::msg::Pose
   return std::hypot(a.position.x - b.position.x, a.position.y - b.position.y);
 }
 
+// The pose turned around (yaw + pi): converts a backward path between its two yaw conventions.
+geometry_msgs::msg::Pose turned(const geometry_msgs::msg::Pose & r)
+{
+  geometry_msgs::msg::Pose p = r;
+  const double yaw = tf2::getYaw(r.orientation) + M_PI;
+  p.orientation.x = 0.0;
+  p.orientation.y = 0.0;
+  p.orientation.z = std::sin(yaw * 0.5);
+  p.orientation.w = std::cos(yaw * 0.5);
+  return p;
+}
+
 geometry_msgs::msg::Pose shifted(const geometry_msgs::msg::Pose & r, const double d, const double dd)
 {
   const double ry = tf2::getYaw(r.orientation);
@@ -139,6 +151,7 @@ FrenetShiftPlannerNode::FrenetShiftPlannerNode(const rclcpp::NodeOptions & optio
   p_.pointcloud_timeout_sec =
     declare_parameter<double>("pointcloud_timeout_sec", p_.pointcloud_timeout_sec);
   p_.objects_timeout_sec = declare_parameter<double>("objects_timeout_sec", p_.objects_timeout_sec);
+  p_.enable_reverse = declare_parameter<bool>("enable_reverse", p_.enable_reverse);
 
   const auto vehicle_info = autoware::vehicle_info_utils::VehicleInfoUtils(*this).getVehicleInfo();
   vehicle_width_m_ = vehicle_info.vehicle_width_m;
@@ -293,22 +306,67 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     return;
   }
   const auto now = this->now();
-  const auto & path = msg->points;
 
-  // Backward path (reverse_lane_follow: yaw = direction of travel, negative velocity): pass it
-  // through as it is -- the same rule path_optimizer uses on GAMA.
-  for (const auto & pp : path) {
+  // [REVERSE-FRENET 2026-12-17] Travel direction of the path: the sign of its first non-zero
+  // velocity (reverse_lane_follow emits one direction per path, cut at the gear change).  A path
+  // that stands still keeps the last direction.
+  int dir = last_dir_;
+  for (const auto & pp : msg->points) {
     if (std::abs(pp.longitudinal_velocity_mps) > 1e-3) {
-      if (pp.longitudinal_velocity_mps < 0.0) {
-        reset_state();
-        RCLCPP_INFO_THROTTLE(
-          get_logger(), *get_clock(), 5000, "[frenet] backward path: passed through unshifted");
-        pub_traj_->publish(pass_through(*msg, 0.0));
-        return;
-      }
+      dir = pp.longitudinal_velocity_mps < 0.0 ? -1 : 1;
       break;
     }
   }
+  if (dir != last_dir_) {
+    // A shift (and its side) of one leg means nothing on the next one.
+    reset_state();
+    RCLCPP_INFO(
+      get_logger(), "[frenet] path direction: %s", dir < 0 ? "BACKWARD (shifts on)" : "forward");
+    last_dir_ = dir;
+  }
+  if (dir < 0 && !p_.enable_reverse) {
+    reset_state();
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 5000,
+      "[frenet] backward path: passed through unshifted (enable_reverse false)");
+    pub_traj_->publish(pass_through(*msg, 0.0));
+    return;
+  }
+  // Everything below works in the TRAVEL frame: path yaw = direction of travel, "front" of the
+  // footprint = the end that leads.  reverse_lane_follow already gives yaw = travel direction;
+  // a backward path in Autoware's own convention (yaw = body heading, freespace) is turned around
+  // here and turned back on output, so downstream sees the convention it sent.
+  bool flip_yaw = false;
+  if (dir < 0) {
+    int agree = 0;
+    int oppose = 0;
+    for (size_t i = 0; i + 1 < msg->points.size() && agree + oppose < 20; ++i) {
+      const auto & a = msg->points[i].pose;
+      const auto & b = msg->points[i + 1].pose;
+      const double dx = b.position.x - a.position.x;
+      const double dy = b.position.y - a.position.y;
+      if (std::hypot(dx, dy) < 0.05) {
+        continue;
+      }
+      const double diff = autoware_utils::normalize_radian(std::atan2(dy, dx) - tf2::getYaw(a.orientation));
+      (std::abs(diff) < M_PI_2 ? agree : oppose)++;
+    }
+    flip_yaw = oppose > agree;
+  }
+  Path travel_path;
+  if (flip_yaw) {
+    travel_path = *msg;
+    for (auto & pp : travel_path.points) {
+      pp.pose = turned(pp.pose);
+    }
+  }
+  const auto & path = flip_yaw ? travel_path.points : msg->points;
+  // Footprint along the direction of travel: backing up, the rear overhang leads.
+  const double lead_m = dir < 0 ? base_to_rear_m_ : base_to_front_m_;
+  const double trail_m = dir < 0 ? base_to_front_m_ : base_to_rear_m_;
+  // The robot's heading in the travel frame (backing up it faces against the travel direction).
+  const double ego_travel_yaw =
+    tf2::getYaw(odom_->pose.pose.orientation) + (dir < 0 ? M_PI : 0.0);
 
   // Nearest path point to the robot.
   size_t nearest = 0;
@@ -327,8 +385,7 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
   const double ex = odom_->pose.pose.position.x - base.position.x;
   const double ey = odom_->pose.pose.position.y - base.position.y;
   const double d0 = -std::sin(base_yaw) * ex + std::cos(base_yaw) * ey;  // left positive
-  const double heading =
-    autoware_utils::normalize_radian(tf2::getYaw(odom_->pose.pose.orientation) - base_yaw);
+  const double heading = autoware_utils::normalize_radian(ego_travel_yaw - base_yaw);
   // Only a robot really off the path gets it unshifted: a sharp heading (after a stop and a tight
   // shift) is planned from with the heading clamped -- passing the path through unshifted there
   // made the trajectory jump sideways and the controller swing out of the lane (sim 2026-12-11).
@@ -368,6 +425,12 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
   // Lanelet tags under a point (route lanelets only).
   const auto map = map_ready_ ? route_handler_.getLaneletMapPtr() : nullptr;
   const bool have_route = map && route_handler_.isHandlerReady();
+  // [REVERSE-FRENET 2026-12-17] A reversed route segment is stored inverted, and ConstLanelet's ==
+  // compares the inverted() bit too: the map's own (forward) lanelet never matched it, so on a
+  // backward mission no tag (disable_frenet, crossing) was read and the lanelet walls were lost.
+  const auto on_route = [&](const lanelet::ConstLanelet & ll) {
+    return route_handler_.isRouteLanelet(ll) || route_handler_.isRouteLanelet(ll.invert());
+  };
   const auto tag_at = [&](const double x, const double y, const auto & has_tag) {
     if (!have_route) {
       return false;
@@ -377,7 +440,7 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
       lanelet::BasicPoint2d(x - 0.05, y - 0.05), lanelet::BasicPoint2d(x + 0.05, y + 0.05));
     for (const auto & ll : map->laneletLayer.search(bbox)) {
       if (
-        has_tag(ll) && route_handler_.isRouteLanelet(ll) &&
+        has_tag(ll) && on_route(ll) &&
         !boost::geometry::disjoint(q, ll.polygon2d().basicPolygon())) {
         return true;
       }
@@ -536,6 +599,7 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     double free_until{0.0};
     bool fully_free{false};
     bool wall_ok{true};
+    double wall_at{-1.0};  // arc length where the footprint left the lane (log only)
     double cost{0.0};
     std::string blocker;  // what stopped it (source, map position, clearance)
     // Arc length from which this path cannot be driven: getting back to d = 0 before a
@@ -771,7 +835,7 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
         if (std::find(seen.begin(), seen.end(), ll.id()) != seen.end()) {
           continue;
         }
-        if (!route_handler_.isRouteLanelet(ll)) {
+        if (!on_route(ll)) {
           continue;
         }
         auto poly = ll.polygon2d().basicPolygon();
@@ -860,8 +924,8 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     const double cy = std::cos(yaw);
     const double sy = std::sin(yaw);
     const double hw = vehicle_width_m_ * 0.5;
-    const double front = base_to_front_m_;
-    const double rear = base_to_rear_m_;
+    const double front = lead_m;
+    const double rear = trail_m;
     std::vector<std::pair<double, double>> fp;
     for (const auto & [lon, lat] : std::initializer_list<std::pair<double, double>>{
            {front, hw}, {-rear, hw}, {-rear, -hw}, {front, -hw}}) {
@@ -928,8 +992,8 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     const double cy = std::cos(yaw);
     const double sy = std::sin(yaw);
     const double hw = vehicle_width_m_ * 0.5 + p_.wall_margin_m;
-    const double front = base_to_front_m_ + p_.wall_margin_m;
-    const double rear = base_to_rear_m_ + p_.wall_margin_m;
+    const double front = lead_m + p_.wall_margin_m;
+    const double rear = trail_m + p_.wall_margin_m;
     const auto out = [&](const double lon, const double lat) {
       return !inside_walls(p.position.x + cy * lon - sy * lat, p.position.y + sy * lon + cy * lat);
     };
@@ -980,24 +1044,52 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
       return;
     }
     const double end = wall_s - 0.5;  // back at 0 half a metre before the place
-    const double L = std::min(ramp, end - c.length);
-    if (L < 1.0) {
+    const double room = end - c.length;
+    if (std::min(ramp, room) < 1.0) {
       return;  // no room to ease: the wall test refuses it
     }
-    for (size_t k = 0; k < c.poses.size(); ++k) {
-      if (c.s[k] > end - L) {
-        c.d[k] *= smooth((end - c.s[k]) / L);
+    // [REVERSE-FRENET 2026-12-17] The ease ramp is disable_tag_ramp_m first (as before); when that
+    // one leaves the lane itself, longer ones up to the longest transition length are tried.
+    // Backing up, the nose trails 0.9 m behind base_link and swings out on a short ramp (sim
+    // R1: a 3 m ramp before a 2.5 -> 2.0 m narrowing was refused, a 6 m one fits).
+    std::vector<double> ramps{std::min(ramp, room)};
+    for (const double l : p_.lengths_m) {
+      if (l > ramps.back() + 1e-6 && l <= room + 1e-6) {
+        ramps.push_back(l);
       }
     }
-    for (size_t k = 0; k < c.poses.size(); ++k) {
-      if (c.s[k] <= end - L - 1e-6) {
-        continue;
+    const std::vector<double> d_orig = c.d;
+    const std::vector<geometry_msgs::msg::Pose> poses_orig = c.poses;
+    for (size_t r = 0; r < ramps.size(); ++r) {
+      const double L = ramps[r];
+      c.d = d_orig;
+      c.poses = poses_orig;
+      for (size_t k = 0; k < c.poses.size(); ++k) {
+        if (c.s[k] > end - L) {
+          c.d[k] *= smooth((end - c.s[k]) / L);
+        }
       }
-      const size_t a = k > 0 ? k - 1 : 0;
-      const size_t b = std::min(k + 1, c.poses.size() - 1);
-      const double ds = c.s[b] - c.s[a];
-      const double dd = ds > 1e-6 ? (c.d[b] - c.d[a]) / ds : 0.0;
-      c.poses[k] = shifted(path[idx[k]].pose, c.d[k], dd);
+      bool out = false;
+      double last_out = -1e9;
+      for (size_t k = 0; k < c.poses.size(); ++k) {
+        if (c.s[k] <= end - L - 1e-6) {
+          continue;
+        }
+        const size_t a = k > 0 ? k - 1 : 0;
+        const size_t b = std::min(k + 1, c.poses.size() - 1);
+        const double ds = c.s[b] - c.s[a];
+        const double dd = ds > 1e-6 ? (c.d[b] - c.d[a]) / ds : 0.0;
+        c.poses[k] = shifted(path[idx[k]].pose, c.d[k], dd);
+        if (
+          !out && r + 1 < ramps.size() && c.s[k] <= end + 1e-6 && !locked[k] &&
+          c.s[k] - last_out >= 0.25) {
+          last_out = c.s[k];
+          out = leaves_lane(c.poses[k]);
+        }
+      }
+      if (!out) {
+        return;  // this ramp stays in the lane (or it is the last one: the wall test judges it)
+      }
     }
   };
   const auto check = [&](Candidate & c, const double margin_new) {
@@ -1035,6 +1127,7 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
       }
       if (!trusted && !locked[k] && c.s[k] <= c.free_until && leaves_lane(c.poses[k])) {
         c.wall_ok = false;
+        c.wall_at = c.s[k];
         return;
       }
       if (!c.fully_free) {
@@ -1170,7 +1263,10 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
         }
       }
       if (b) {
-        why << " " << t << ":" << b->free_until << (b->wall_ok ? "" : "W");
+        why << " " << t << ":" << b->free_until;
+        if (!b->wall_ok) {
+          why << "W@" << b->wall_at;
+        }
       }
     }
     std::string held_by;
@@ -1248,7 +1344,10 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
   const auto vel_at = [&](const size_t i, const double s) {
     double v = path[i].longitudinal_velocity_mps;
     if (!fully_free) {
-      v = s > stop_at ? 0.0 : std::min(v, std::sqrt(2.0 * decel * std::max(0.0, stop_at - s)));
+      // On the magnitude: a backward velocity is negative (std::min kept it at full speed).
+      const double sign = v < 0.0 ? -1.0 : 1.0;
+      v = sign * (s > stop_at ? 0.0
+                              : std::min(std::abs(v), std::sqrt(2.0 * decel * std::max(0.0, stop_at - s))));
     }
     return v;
   };
@@ -1316,6 +1415,11 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
       tp.pose = shifted(path[i].pose, d_tail, 0.0);
       tp.longitudinal_velocity_mps = static_cast<float>(vel_at(i, s));
       traj.points.push_back(tp);
+    }
+  }
+  if (flip_yaw) {
+    for (auto & tp : traj.points) {
+      tp.pose = turned(tp.pose);
     }
   }
   pub_traj_->publish(traj);
