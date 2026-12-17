@@ -606,6 +606,10 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     // Arc length from which this path cannot be driven: getting back to d = 0 before a
     // disable_frenet stretch needs more curvature than allowed.  The robot stops before it.
     double kink_at{std::numeric_limits<double>::infinity()};
+    // A wall-ease ramp sharper than the current speed allows: driven at ramp_vmax.
+    double ramp_s0{0.0};
+    double ramp_s1{-1.0};
+    double ramp_vmax{std::numeric_limits<double>::infinity()};
   };
 
   // Sharper shifts the slower the robot goes, capped by the steering.
@@ -1154,14 +1158,34 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     }
     const double end = wall_s - 0.5;  // back at 0 half a metre before the place
     const double room = end - c.length;
-    if (std::min(ramp, room) < 1.0) {
-      return;  // no room to ease: the wall test refuses it
+    // [RAMP-CURVATURE 2026-12-17] A smoothstep of height A over L peaks at 10/sqrt(3) A / L^2.
+    // Squeezed into the room left before a narrowing, the ramp had been as short as 1 m (0.8 m
+    // of offset: ~4.6 1/m) -- the robot could not follow it, was still shifted at the wall and
+    // stopped for stuck recovery (sim B1Ra, backing up).  Now the ramp is as long as the
+    // current speed's cap wants (max_curvature, as build()) where the room allows, and never
+    // sharper than the steering cap (p_.max_curvature); a ramp sharper than the speed allows
+    // gets its own speed limit (kappa v^2 <= max_lateral_accel), so the robot slows for it in
+    // time instead of meeting it too fast.  Holding it to the speed cap alone left no ramp at
+    // speed, and the robot stopped shifted right at the narrowing (sim B1Rb).  With no room
+    // even for the steering cap the wall test refuses the shift.
+    double amp = 0.0;
+    for (size_t k = 0; k < c.d.size(); ++k) {
+      if (c.s[k] >= c.length - 1e-6 && c.s[k] <= end + 1e-6) {
+        amp = std::max(amp, std::abs(c.d[k]));
+      }
+    }
+    const double c_peak = 10.0 / std::sqrt(3.0);
+    const double l_soft = std::sqrt(c_peak * amp / std::max(1e-3, max_curvature));
+    const double l_hard = std::sqrt(c_peak * amp / std::max(1e-3, p_.max_curvature));
+    const double l_first = std::max({std::min(std::max(ramp, l_soft), room), l_hard, 1.0});
+    if (l_first > room + 1e-6) {
+      return;  // no room to ease within the cap: the wall test refuses it
     }
     // [REVERSE-FRENET 2026-12-17] The ease ramp is disable_tag_ramp_m first (as before); when that
     // one leaves the lane itself, longer ones up to the longest transition length are tried.
     // Backing up, the nose trails 0.9 m behind base_link and swings out on a short ramp (sim
     // R1: a 3 m ramp before a 2.5 -> 2.0 m narrowing was refused, a 6 m one fits).
-    std::vector<double> ramps{std::min(ramp, room)};
+    std::vector<double> ramps{l_first};
     for (const double l : p_.lengths_m) {
       if (l > ramps.back() + 1e-6 && l <= room + 1e-6) {
         ramps.push_back(l);
@@ -1173,6 +1197,12 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
       const double L = ramps[r];
       c.d = d_orig;
       c.poses = poses_orig;
+      const double kappa = c_peak * amp / (L * L);
+      c.ramp_s0 = end - L;
+      c.ramp_s1 = end;
+      c.ramp_vmax = kappa > max_curvature + 1e-6
+                      ? std::sqrt(p_.max_lateral_accel / kappa)
+                      : std::numeric_limits<double>::infinity();
       for (size_t k = 0; k < c.poses.size(); ++k) {
         if (c.s[k] > end - L) {
           c.d[k] *= smooth((end - c.s[k]) / L);
@@ -1478,7 +1508,11 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
   for (size_t k = 0; k < best->poses.size(); ++k) {
     TrajectoryPoint tp;
     tp.pose = best->poses[k];
-    tp.longitudinal_velocity_mps = static_cast<float>(vel_at(idx[k], best->s[k]));
+    double v = vel_at(idx[k], best->s[k]);
+    if (best->s[k] >= best->ramp_s0 && best->s[k] <= best->ramp_s1) {
+      v = (v < 0.0 ? -1.0 : 1.0) * std::min(std::abs(v), best->ramp_vmax);
+    }
+    tp.longitudinal_velocity_mps = static_cast<float>(v);
     traj.points.push_back(tp);
   }
   {
@@ -1517,8 +1551,13 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
       const double s = tail_s[i - idx.back() - 1];
       double d_tail = d_end;
       if (tail_out < std::numeric_limits<double>::max()) {
-        const double L = std::max(0.3, std::min(ramp, tail_out - s0));
-        d_tail = d_end * smooth((tail_out - s) / L);
+        // [RAMP-CURVATURE 2026-12-17] Held to the curvature cap like the shifts: squeezed to
+        // 0.3 m, this tail ramp kinked the trajectory at the end of the horizon (sim B1).
+        const double l_curv =
+          std::sqrt(10.0 / std::sqrt(3.0) * std::abs(d_end) / std::max(1e-3, max_curvature));
+        const double L = std::max({0.3, std::min(ramp, tail_out - s0), l_curv});
+        const double tail_end = std::max(tail_out, s0 + L);
+        d_tail = d_end * smooth((tail_end - s) / L);
       }
       TrajectoryPoint tp;
       tp.pose = shifted(path[i].pose, d_tail, 0.0);
