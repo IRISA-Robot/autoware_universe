@@ -60,6 +60,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -815,8 +816,9 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
   // Walls, preferably: the route lanelets the path runs on, as polygons -- the drivable area of
   // the behavior path is widened on curves by its dynamic expansion, past the lanelets.
   std::vector<lanelet::BasicPolygon2d> lane_polys;
+  std::vector<lanelet::Id> lane_ids;
   if (have_route) {
-    std::vector<lanelet::Id> seen;
+    auto & seen = lane_ids;
     double last = -1e9;
     double acc = 0.0;
     for (size_t i = 0; i < path.size(); ++i) {
@@ -850,15 +852,85 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
   const bool use_lanelets = !lane_polys.empty();
   const bool have_walls =
     use_lanelets || (msg->left_bound.size() >= 2 && msg->right_bound.size() >= 2);
-  const auto inside_walls = [&](const double x, const double y) {
-    if (use_lanelets) {
-      const lanelet::BasicPoint2d q(x, y);
+  const auto inside_polys = [&](const double x, const double y) {
+    const lanelet::BasicPoint2d q(x, y);
+    for (const auto & poly : lane_polys) {
+      if (boost::geometry::covered_by(q, poly)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  // [WALL-RASTER 2026-12-17] (WallRaster): rebuilt when the lanelets change or the robot has
+  // moved a quarter of the window from where it was built; filled lazily, cell by cell.
+  if (use_lanelets) {
+    std::vector<int64_t> ids(lane_ids.begin(), lane_ids.end());
+    std::sort(ids.begin(), ids.end());
+    auto & wr = wall_raster_;
+    // The window holds the horizon (and a footprint) around the robot: ~25 m on a lane, the
+    // whole crossing on one.  Off the window the polygons answer, so it only costs time.
+    const double need = lookahead + 10.0;
+    const double ox = odom_->pose.pose.position.x;
+    const double oy = odom_->pose.pose.position.y;
+    if (
+      wr.cells.empty() || wr.ids != ids || need > wr.half + 1e-6 ||
+      std::hypot(ox - wr.cx, oy - wr.cy) > 0.25 * wr.half) {
+      const double half = need;
+      wr.half = half;
+      wr.ids = std::move(ids);
+      wr.cx = ox;
+      wr.cy = oy;
+      wr.x0 = ox - half;
+      wr.y0 = oy - half;
+      wr.width = wr.height = static_cast<int>(std::ceil(2.0 * half / wr.res));
+      wr.cells.assign(static_cast<size_t>(wr.width) * wr.height, WallRaster::kUnknown);
+      // Every cell an edge passes through, and its neighbours (an edge only grazing a cell
+      // corner between two samples still lies in a neighbour of a sampled cell).
+      const double step = 0.5 * wr.res;
       for (const auto & poly : lane_polys) {
-        if (boost::geometry::covered_by(q, poly)) {
-          return true;
+        for (size_t i = 0; i < poly.size(); ++i) {
+          const auto & a = poly[i];
+          const auto & b = poly[(i + 1) % poly.size()];
+          const double len = (b - a).norm();
+          const int n = std::max(1, static_cast<int>(std::ceil(len / step)));
+          for (int j = 0; j <= n; ++j) {
+            const lanelet::BasicPoint2d q = a + (b - a) * (static_cast<double>(j) / n);
+            const int c = static_cast<int>(std::floor((q.x() - wr.x0) / wr.res));
+            const int r = static_cast<int>(std::floor((q.y() - wr.y0) / wr.res));
+            for (int dr = -1; dr <= 1; ++dr) {
+              for (int dc = -1; dc <= 1; ++dc) {
+                const int cc = c + dc;
+                const int rr = r + dr;
+                if (cc >= 0 && rr >= 0 && cc < wr.width && rr < wr.height) {
+                  wr.cells[static_cast<size_t>(rr) * wr.width + cc] = WallRaster::kEdge;
+                }
+              }
+            }
+          }
         }
       }
-      return false;
+    }
+  }
+  const auto inside_walls = [&](const double x, const double y) {
+    if (use_lanelets) {
+      auto & wr = wall_raster_;
+      const double fc = std::floor((x - wr.x0) / wr.res);
+      const double fr = std::floor((y - wr.y0) / wr.res);
+      if (fc < 0.0 || fr < 0.0 || fc >= wr.width || fr >= wr.height) {
+        return inside_polys(x, y);
+      }
+      const int c = static_cast<int>(fc);
+      const int r = static_cast<int>(fr);
+      auto & v = wr.cells[static_cast<size_t>(r) * wr.width + c];
+      if (v == WallRaster::kUnknown) {
+        v = inside_polys(wr.x0 + (c + 0.5) * wr.res, wr.y0 + (r + 0.5) * wr.res)
+              ? WallRaster::kIn
+              : WallRaster::kOut;
+      }
+      if (v == WallRaster::kEdge) {
+        return inside_polys(x, y);
+      }
+      return v == WallRaster::kIn;
     }
     return point_in_polygon(drivable, x, y);
   };
@@ -1015,6 +1087,43 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
     }
     return false;
   };
+  // [WALL-CACHE 2026-12-17] The same pose is asked many times a cycle: past their transition, the
+  // candidates of one target (one per transition length) share their poses, and a narrow place
+  // asks every candidate again.  Answers kept per path point and exact pose (bit for bit).
+  struct PoseKey
+  {
+    size_t k;
+    double x, y, qz, qw;
+    bool operator==(const PoseKey & o) const
+    {
+      return k == o.k && x == o.x && y == o.y && qz == o.qz && qw == o.qw;
+    }
+  };
+  struct PoseKeyHash
+  {
+    size_t operator()(const PoseKey & q) const
+    {
+      size_t h = std::hash<size_t>{}(q.k);
+      for (const double v : {q.x, q.y, q.qz, q.qw}) {
+        h ^= std::hash<double>{}(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      }
+      return h;
+    }
+  };
+  std::unordered_map<PoseKey, bool, PoseKeyHash> lane_cache;
+  const auto leaves_lane_at = [&](const size_t k, const geometry_msgs::msg::Pose & p) {
+    if (p.orientation.x != 0.0 || p.orientation.y != 0.0) {
+      return leaves_lane(p);  // not a planar pose built here: not cached
+    }
+    const PoseKey key{k, p.position.x, p.position.y, p.orientation.z, p.orientation.w};
+    const auto it = lane_cache.find(key);
+    if (it != lane_cache.end()) {
+      return it->second;
+    }
+    const bool out = leaves_lane(p);
+    lane_cache.emplace(key, out);
+    return out;
+  };
   // [WALL-EASE 2026-12-14] A shift is held at its offset to the end of the horizon.  When that
   // held offset leaves the lane only well after the shift is complete -- the path itself swings
   // over there (prefer_lateral_ratio right after a crossing: 1.5 m, sim 2026-12-14) -- the shift
@@ -1035,7 +1144,7 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
         continue;
       }
       last = c.s[k];
-      if (leaves_lane(c.poses[k])) {
+      if (leaves_lane_at(k, c.poses[k])) {
         wall_s = c.s[k];
         break;
       }
@@ -1084,7 +1193,7 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
           !out && r + 1 < ramps.size() && c.s[k] <= end + 1e-6 && !locked[k] &&
           c.s[k] - last_out >= 0.25) {
           last_out = c.s[k];
-          out = leaves_lane(c.poses[k]);
+          out = leaves_lane_at(k, c.poses[k]);
         }
       }
       if (!out) {
@@ -1125,7 +1234,7 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
           << c.d[k] << ")";
         c.blocker = o.str();
       }
-      if (!trusted && !locked[k] && c.s[k] <= c.free_until && leaves_lane(c.poses[k])) {
+      if (!trusted && !locked[k] && c.s[k] <= c.free_until && leaves_lane_at(k, c.poses[k])) {
         c.wall_ok = false;
         c.wall_at = c.s[k];
         return;

@@ -110,6 +110,30 @@ struct PointsGrid
   }
 };
 
+/// [WALL-RASTER 2026-12-17] The lanelet walls on a grid, for the "inside the lane" test of the
+/// footprint outline (thousands of polygon tests a cycle, most of the cycle time on a crossing).
+/// A cell that no polygon edge crosses is wholly inside or wholly outside every polygon, so the
+/// answer at its centre holds for every point in it -- it is asked once and kept.  Cells an edge
+/// crosses (with their neighbours) and points off the grid are asked of the polygons, as before:
+/// the answers are exactly those of the polygon test.
+struct WallRaster
+{
+  static constexpr uint8_t kUnknown = 0;
+  static constexpr uint8_t kIn = 1;
+  static constexpr uint8_t kOut = 2;
+  static constexpr uint8_t kEdge = 3;
+  std::vector<int64_t> ids;  // the lanelets it was built for (sorted)
+  double cx{0.0};            // window centre (robot when built)
+  double cy{0.0};
+  double half{0.0};  // window half size [m]
+  double x0{0.0};
+  double y0{0.0};
+  double res{0.05};
+  int width{0};
+  int height{0};
+  std::vector<uint8_t> cells;
+};
+
 class FrenetShiftPlannerNode : public rclcpp::Node
 {
 public:
@@ -151,6 +175,7 @@ private:
   autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr objects_;
   rclcpp::Time objects_at_;
   std::shared_ptr<PointsGrid> grid_;
+  WallRaster wall_raster_;
 
   autoware::route_handler::RouteHandler route_handler_;
   bool map_ready_{false};
