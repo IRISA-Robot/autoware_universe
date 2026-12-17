@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -173,6 +174,14 @@ void StuckRecoverySupervisorNode::load_parameters()
   p.transit_lookahead_m = declare_parameter<double>("transit_lookahead_m", 5.0);
   p.transit_join_min_m = declare_parameter<double>("transit_join_min_m", 1.5);
   p.transit_join_gain = declare_parameter<double>("transit_join_gain", 2.5);
+  p.handback_via_lane_driving =
+    declare_parameter<bool>("handback_via_lane_driving", p.handback_via_lane_driving);
+  p.topic_lane_driving_trajectory = declare_parameter<std::string>(
+    "topic_lane_driving_trajectory", p.topic_lane_driving_trajectory);
+  p.lane_driving_trajectory_timeout_sec = declare_parameter<double>(
+    "lane_driving_trajectory_timeout_sec", p.lane_driving_trajectory_timeout_sec);
+  p.lane_driving_max_start_offset_m = declare_parameter<double>(
+    "lane_driving_max_start_offset_m", p.lane_driving_max_start_offset_m);
   p.rejoin_lateral_tolerance_m =
     declare_parameter<double>("rejoin_lateral_tolerance_m", 0.5);
   p.aeb_lookahead_m = declare_parameter<double>("aeb_lookahead_m", 1.5);
@@ -407,6 +416,14 @@ void StuckRecoverySupervisorNode::setup_interfaces()
     [this](const autoware_planning_msgs::msg::Trajectory::ConstSharedPtr msg) {
       trajectory_ = msg;
     });
+  if (param_.handback_via_lane_driving) {
+    sub_lane_driving_trajectory_ = create_subscription<autoware_planning_msgs::msg::Trajectory>(
+      param_.topic_lane_driving_trajectory, qos,
+      [this](const autoware_planning_msgs::msg::Trajectory::ConstSharedPtr msg) {
+        lane_driving_trajectory_ = msg;
+        lane_driving_trajectory_at_ = this->now();
+      });
+  }
   sub_map_ = create_subscription<autoware_map_msgs::msg::LaneletMapBin>(
     param_.topic_map, rclcpp::QoS{1}.transient_local(),
     [this](const autoware_map_msgs::msg::LaneletMapBin::ConstSharedPtr msg) {
@@ -1959,6 +1976,10 @@ void StuckRecoverySupervisorNode::step_recovery()
       abort_episode("ran out of escape goals while still off the path");
       return;
     }
+    if (param_.handback_via_lane_driving) {
+      try_handback_to_lane_driving("escape goal passed and none left ahead");
+      return;
+    }
     if (!may_enter_transit()) {
       return;
     }
@@ -2120,11 +2141,158 @@ void StuckRecoverySupervisorNode::step_recovery()
   // shows up as an obstacle near the footprint rather than as a number; and
   // rejoin_lateral_tolerance_m still gates TRANSIT -> COOLDOWN, which is the interlock that
   // actually matters -- lane driving does not get the robot until it is back on the path.
+  if (param_.handback_via_lane_driving) {
+    try_handback_to_lane_driving("corridor ahead is clear");
+    return;
+  }
   if (!may_enter_transit()) {
     return;
   }
   cooldown_until_ = now + rclcpp::Duration::from_seconds(param_.cooldown_sec);
   transition(State::TRANSIT, "corridor ahead is clear; lining up before handing back");
+}
+
+bool StuckRecoverySupervisorNode::try_handback_to_lane_driving(const std::string & what)
+{
+  // [NO-TRANSIT 2026-12-17] TRANSIT was built for a lane driving that could only start from
+  // the path, and on the premise that a clear corridor made lining up safe.  Both checks
+  // that called the corridor clear walk the lane CENTERLINE from the robot's projection on
+  // it: with the robot 2 m off the path (sim hibikino 2026-12-17) a pedestrian beside and
+  // just behind that projection was in neither, TRANSIT drove the robot back towards the
+  // path, and it hit the pedestrian.  frenet_shift plans from the robot itself, so its own
+  // trajectory is the way back -- and exactly what is about to be driven.  That is what is
+  // checked here, and lane driving gets the robot as it stands.
+  const auto now = this->now();
+  // Lane driving does not run while this scenario drives (behavior_path_planner only plans in
+  // LaneDriving): its trajectory goes stale as soon as RECOVERY begins and never comes back
+  // until the hand-back -- waiting for it held every episode to its timeout (sim 2026-12-17).
+  // Then the corridor and hand-back clearance tests that brought us here decide, and lane
+  // driving, which plans from where the robot stands, takes it as it is: frenet and the
+  // motion_velocity_planner stop modules judge the way back, not TRANSIT's blind line-up.
+  const bool lane_fresh =
+    lane_driving_trajectory_ &&
+    (now - lane_driving_trajectory_at_).seconds() <= param_.lane_driving_trajectory_timeout_sec;
+  if (!lane_fresh) {
+    lane_handback_since_.reset();
+    cooldown_until_ = now + rclcpp::Duration::from_seconds(param_.cooldown_sec);
+    transition(
+      State::COOLDOWN,
+      what + "; lane driving is paused during recovery, so handing back on the corridor test "
+             "(no TRANSIT)");
+    return true;
+  }
+  std::string why;
+  if (!lane_driving_handback_ok(&why)) {
+    lane_handback_since_.reset();
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 2000,
+      "[episode %u] %s, but not handing back yet: lane driving's trajectory %s", episode_id_,
+      what.c_str(), why.c_str());
+    return false;
+  }
+  if (!lane_handback_since_) {
+    lane_handback_since_ = now;
+  }
+  const double held = (now - *lane_handback_since_).seconds();
+  if (held < param_.clear_hold_sec) {
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 2000,
+      "[episode %u] %s and lane driving's trajectory is clear from the robot on, holding it for "
+      "%.1f s of the %.1f s required",
+      episode_id_, what.c_str(), held, param_.clear_hold_sec);
+    return false;
+  }
+  lane_handback_since_.reset();
+  cooldown_until_ = now + rclcpp::Duration::from_seconds(param_.cooldown_sec);
+  transition(
+    State::COOLDOWN,
+    what + "; lane driving's trajectory is clear from the robot on -- handing back (no TRANSIT)");
+  return true;
+}
+
+bool StuckRecoverySupervisorNode::lane_driving_handback_ok(std::string * why)
+{
+  const auto say = [&](const std::string & s) {
+    if (why != nullptr) {
+      *why = s;
+    }
+    return false;
+  };
+  const auto & traj = lane_driving_trajectory_;
+  if (!traj || traj->points.size() < 2) {
+    return say("has not arrived");
+  }
+  if (!odom_) {
+    return say("cannot be judged without odometry");
+  }
+  const double age = (this->now() - lane_driving_trajectory_at_).seconds();
+  if (age > param_.lane_driving_trajectory_timeout_sec) {
+    return say("is stale (" + std::to_string(age).substr(0, 4) + " s old)");
+  }
+  if (!points_grid_) {
+    return say("cannot be judged: no obstacle-only costmap");
+  }
+  if (!points_grid_is_fresh()) {
+    return say("cannot be judged: the obstacle-only costmap is stale");
+  }
+  // Nearest by position alone: on a reverse mission the poses face the travel direction.
+  const auto & ego = odom_->pose.pose;
+  size_t nearest = 0;
+  double best = std::numeric_limits<double>::max();
+  for (size_t i = 0; i < traj->points.size(); ++i) {
+    const double d = distance2d(traj->points[i].pose, ego);
+    if (d < best) {
+      best = d;
+      nearest = i;
+    }
+  }
+  if (best > param_.lane_driving_max_start_offset_m) {
+    char buf[96];
+    std::snprintf(
+      buf, sizeof(buf), "passes %.2f m from the robot (limit %.2f m): not planned from here",
+      best, param_.lane_driving_max_start_offset_m);
+    return say(buf);
+  }
+  if (!plan_follows_mission_direction(*traj)) {
+    return say("does not go the mission's way: " + aeb_reason_);
+  }
+  const double margin = preset().handback_margin_m;
+  const int threshold = param_.aeb_occupancy_threshold;
+  double arc = 0.0;
+  for (size_t i = nearest; i < traj->points.size(); ++i) {
+    if (i > nearest) {
+      arc += distance2d(traj->points[i - 1].pose, traj->points[i].pose);
+    }
+    if (arc > param_.handback_horizon_m) {
+      break;
+    }
+    const auto & tp = traj->points[i];
+    const bool last = i + 1 == traj->points.size();
+    if (std::abs(tp.longitudinal_velocity_mps) < 1e-3 && !last) {
+      char buf[96];
+      std::snprintf(buf, sizeof(buf), "stops %.2f m ahead (lane driving is held there)", arc);
+      return say(buf);
+    }
+    // The footprint along the body: a backward point's pose faces the travel direction.
+    geometry_msgs::msg::Pose body = tp.pose;
+    if (tp.longitudinal_velocity_mps < -1e-3) {
+      const double yaw = tf2::getYaw(body.orientation) + M_PI;
+      body.orientation.x = 0.0;
+      body.orientation.y = 0.0;
+      body.orientation.z = std::sin(yaw * 0.5);
+      body.orientation.w = std::cos(yaw * 0.5);
+    }
+    const auto [blocked, total] =
+      footprint_blocked_count_in(*points_grid_, body, margin, threshold, false);
+    if (total > 0 && blocked > 0) {
+      char buf[128];
+      std::snprintf(
+        buf, sizeof(buf), "comes within %.2f m of an obstacle %.2f m along, at (%.2f, %.2f)",
+        margin, arc, body.position.x, body.position.y);
+      return say(buf);
+    }
+  }
+  return true;
 }
 
 bool StuckRecoverySupervisorNode::may_enter_transit()

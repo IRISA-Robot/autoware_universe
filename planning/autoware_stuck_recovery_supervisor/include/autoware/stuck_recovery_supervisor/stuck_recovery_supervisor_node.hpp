@@ -221,6 +221,20 @@ private:
     /// Join length per metre of lateral offset.  2.5 gives roughly a 22-degree approach.
     double transit_join_gain{2.5};
 
+    // [NO-TRANSIT 2026-12-17] Hand back straight from RECOVERY, without TRANSIT, once lane
+    // driving's own trajectory -- which a lane-driving planner that starts at the robot
+    // (frenet_shift) has -- is clear from the robot on.  Only for such a planner: one that
+    // plans from the path (MPT) still needs the robot lined up first.
+    bool handback_via_lane_driving{false};
+    /// The trajectory lane driving would drive (before the scenario selector).
+    std::string topic_lane_driving_trajectory{"/planning/scenario_planning/lane_driving/trajectory"};
+    /// Older than this, the lane-driving trajectory is not trusted for a hand-back.
+    double lane_driving_trajectory_timeout_sec{1.0};
+    /// The lane-driving trajectory has to pass this close to the robot: farther, it was not
+    /// planned from where the robot stands (frenet passes the path through unshifted when
+    /// the robot is too far off it) and says nothing about the way from here.
+    double lane_driving_max_start_offset_m{0.5};
+
     // Recovery's own emergency brake.  The relayed plan was computed against an older
     // costmap; if the world has since put something in it, stop rather than drive it.
     double aeb_lookahead_m{1.5};
@@ -480,6 +494,15 @@ private:
   /// False while the robot has not yet moved transit_retry_progress_m since TRANSIT last fell
   /// back to RECOVERY.
   bool may_enter_transit();
+  /// [NO-TRANSIT] Would lane driving, handed the robot now, drive away clear?  Its current
+  /// trajectory has to start at the robot, go the mission's way, not stop within
+  /// handback_horizon_m (but at its end), and keep the preset's handback_margin_m from every
+  /// obstacle on the obstacle-only grid over that horizon -- the robot's own pose included.
+  /// `why` receives the reason when it is not.
+  bool lane_driving_handback_ok(std::string * why);
+  /// [NO-TRANSIT] RECOVERY -> COOLDOWN once lane_driving_handback_ok() has held for
+  /// clear_hold_sec.  Returns whether it handed back.
+  bool try_handback_to_lane_driving(const std::string & what);
   /// Trajectory along the reference path from the robot, at recovery_speed_limit_mps,
   /// signed by the mission's direction of travel.
   autoware_planning_msgs::msg::Trajectory build_transit_trajectory() const;
@@ -721,6 +744,8 @@ private:
   rclcpp::Time clear_since_{0, 0, RCL_ROS_TIME};
   /// When the heading last came inside transit_yaw_tolerance_rad.
   rclcpp::Time transit_aligned_since_{0, 0, RCL_ROS_TIME};
+  /// [NO-TRANSIT] Since when lane_driving_handback_ok() has held without a break.
+  std::optional<rclcpp::Time> lane_handback_since_{};
   rclcpp::Time cooldown_until_{0, 0, RCL_ROS_TIME};
   bool is_stopped_{false};
 
@@ -817,6 +842,8 @@ private:
   autoware_vehicle_msgs::msg::VelocityReport::ConstSharedPtr velocity_{};
   autoware_control_msgs::msg::Control::ConstSharedPtr control_cmd_{};
   autoware_planning_msgs::msg::Trajectory::ConstSharedPtr trajectory_{};
+  autoware_planning_msgs::msg::Trajectory::ConstSharedPtr lane_driving_trajectory_{};
+  rclcpp::Time lane_driving_trajectory_at_{0, 0, RCL_ROS_TIME};
   rclcpp::Subscription<autoware_map_msgs::msg::LaneletMapBin>::SharedPtr sub_map_{};
   autoware::route_handler::RouteHandler route_handler_{};
   bool map_ready_{false};
@@ -969,6 +996,8 @@ private:
   rclcpp::Subscription<autoware_vehicle_msgs::msg::VelocityReport>::SharedPtr sub_velocity_{};
   rclcpp::Subscription<autoware_control_msgs::msg::Control>::SharedPtr sub_control_cmd_{};
   rclcpp::Subscription<autoware_planning_msgs::msg::Trajectory>::SharedPtr sub_trajectory_{};
+  rclcpp::Subscription<autoware_planning_msgs::msg::Trajectory>::SharedPtr
+    sub_lane_driving_trajectory_{};
   rclcpp::Subscription<autoware_planning_msgs::msg::LaneletRoute>::SharedPtr sub_route_{};
   rclcpp::Subscription<autoware_active_route_window_msgs::msg::ActiveRouteWindow>::SharedPtr
     sub_active_route_window_{};
