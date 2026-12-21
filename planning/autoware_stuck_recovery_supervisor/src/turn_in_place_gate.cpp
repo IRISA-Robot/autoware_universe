@@ -57,6 +57,8 @@ std::string turn_in_place_state_name(uint8_t state)
       return "ERROR";
     case TurnInPlaceState::REVERSING_TO_TURN_SPOT:
       return "REVERSING_TO_TURN_SPOT";
+    case TurnInPlaceState::K_TURNING:
+      return "K_TURNING";
     default:
       return "UNKNOWN(" + std::to_string(static_cast<int>(state)) + ")";
   }

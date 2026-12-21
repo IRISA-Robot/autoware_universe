@@ -8,6 +8,8 @@ uint8 COOLDOWN = 4                # turn done; holding a moment before handing b
 uint8 ERROR = 5                   # a phase timed out; the robot is held still
 uint8 REVERSING_TO_TURN_SPOT = 6  # the road is too narrow to turn here: backing up along the
                                   # route (towards the goal) to the first spot wide enough
+uint8 K_TURNING = 7               # turn_mode k_turn (robot v1, Ackermann): stuck recovery is
+                                  # turning the robot around forward and backward (A*)
 
 builtin_interfaces/Time stamp
 uint8 state

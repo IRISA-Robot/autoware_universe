@@ -12,6 +12,7 @@
   <arg name="vehicle_param_file" default="$(find-pkg-share gama_vehicle_description)/config/vehicle_info.param.yaml"/>
   <arg name="input_pointcloud_topic_name" default="/perception/obstacle_segmentation/pointcloud"/>
   <arg name="input_pointcloud_frame" default="base_link"/>
+  <arg name="turn_mode" default="spin" description="spin (robot v2) | k_turn (robot v1)"/>
   <arg name="crop_half_size_m" default="2.0"/>
   <arg name="crop_min_z_m" default="-0.5"/>
   <arg name="crop_max_z_m" default="2.0"/>
@@ -52,6 +53,9 @@
       <remap from="~/output/velocity_limit" to="/planning/scenario_planning/max_velocity_candidates"/>
       <remap from="~/output/clear_velocity_limit" to="/planning/scenario_planning/clear_velocity_limit"/>
       <remap from="~/output/reverse_request" to="/planning/turn_in_place/reverse_request"/>
+      <remap from="~/output/turnaround_request" to="/planning/turn_in_place/turnaround_request"/>
+      <remap from="~/input/turnaround_status" to="/planning/turn_in_place/turnaround_status"/>
+      <param name="turn_mode" value="$(var turn_mode)"/>
     </node>
 
     <node pkg="autoware_turn_in_place_supervisor" exec="turn_in_place_executor_node" name="executor" output="screen">

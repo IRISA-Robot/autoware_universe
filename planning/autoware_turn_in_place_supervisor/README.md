@@ -11,6 +11,26 @@ face the right way, at the start of a mission and at the apex of an out-and-back
 this package's job. Where the road is too narrow to spin, the robot backs up along the route
 (towards the goal) to the first spot wide enough, or all the way to the goal when there is none.
 
+## Turn modes (`turn_mode`, launch arg `turn_mode`)
+
+- `spin` (robot v2): turns in place, as described below.
+- `k_turn` (robot v1, Ackermann, cannot spin): from CHECK_CLEARANCE the supervisor enters
+  `K_TURNING`. It puts the k-turn controller profile in force (`k_turn.controller_param_names` /
+  `_values` on `k_turn.controller_node`; the replaced values are restored on every exit, and kept
+  in `k_turn.snapshot_file` so a crash is undone on the next start). Then it releases the robot and
+  publishes a `TurnaroundRequest` on `/planning/turn_in_place/turnaround_request`: a goal on the
+  route centreline beside the robot, facing the route. `stuck_recovery_supervisor` drives it as a
+  RECOVERY episode on its `turnaround` freespace preset (A* forward and backward legs,
+  `recovery_freespace_planner.turnaround.param.yaml`), and answers on
+  `/planning/turn_in_place/turnaround_status`.
+  - DONE within `k_turn.done_angle_deg` leads to COOLDOWN, and lane driving takes out the rest.
+  - FAILED while more than half turned (below `trigger_angle_deg`) leads to another try.
+  - FAILED while still facing away leads to REVERSING_TO_TURN_SPOT, as in spin mode.
+  - The number of tries is bounded by `k_turn.max_attempts`.
+
+  Needs `stuck_recovery_mode:=recovery`. In the planning simulator, `turn_mode:=k_turn` also
+  leaves the steering-mode (spin) mock off.
+
 ## Nodes
 
 ### `turn_in_place_supervisor` (decision, 10 Hz)

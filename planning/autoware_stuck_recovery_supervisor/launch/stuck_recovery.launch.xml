@@ -28,6 +28,9 @@
        parameter files per dotted key, later file wins, so this holds only the handful of
        keys that differ. -->
   <arg name="recovery_freespace_planner_narrow_param_path"/>
+  <!-- [K-TURN 2026-12-21] TURNAROUND preset: override file for the instance that plans the
+       k-turn asked for by the turn-in-place supervisor (turn_mode k_turn). -->
+  <arg name="recovery_freespace_planner_turnaround_param_path" default="$(var recovery_freespace_planner_narrow_param_path)"/>
 
   <group>
     <push-ros-namespace namespace="/planning"/>
@@ -126,6 +129,23 @@
         <param from="$(var recovery_freespace_planner_param_path)"/>
         <param from="$(var recovery_freespace_planner_narrow_param_path)"/>
         <param name="planning_algorithm" value="$(var recovery_freespace_algorithm)"/>
+        <extra_arg name="use_intra_process_comms" value="false"/>
+      </composable_node>
+
+      <!-- [K-TURN 2026-12-21] TURNAROUND preset instance: the k-turn of robot v1 (tight
+           turning, many cusps, a narrow goal heading).  Idle unless armed. -->
+      <composable_node pkg="autoware_freespace_planner" plugin="autoware::freespace_planner::FreespacePlannerNode" name="freespace_planner_turnaround" namespace="">
+        <remap from="~/input/route" to="/planning/recovery/turnaround/route"/>
+        <remap from="~/input/scenario" to="/planning/recovery/turnaround/scenario"/>
+        <remap from="~/input/occupancy_grid" to="costmap_generator/occupancy_grid"/>
+        <remap from="~/input/odometry" to="/localization/kinematic_state"/>
+        <remap from="~/output/trajectory" to="/planning/recovery/turnaround/freespace_trajectory"/>
+        <remap from="~/output/full_trajectory" to="/planning/recovery/turnaround/freespace_full_trajectory"/>
+        <remap from="is_completed" to="/planning/recovery/turnaround/is_completed"/>
+        <param from="$(var vehicle_param_file)"/>
+        <param from="$(var recovery_freespace_planner_param_path)"/>
+        <param from="$(var recovery_freespace_planner_turnaround_param_path)"/>
+        <param name="planning_algorithm" value="astar"/>
         <extra_arg name="use_intra_process_comms" value="false"/>
       </composable_node>
 

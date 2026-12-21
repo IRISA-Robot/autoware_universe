@@ -26,6 +26,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <fstream>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -66,6 +68,58 @@ TurnInPlaceSupervisorNode::TurnInPlaceSupervisorNode(const rclcpp::NodeOptions &
   decision_params_.turn_timeout_sec = declare_parameter<double>("turn_timeout_sec");
   decision_params_.enable_reverse_to_turn_spot =
     declare_parameter<bool>("enable_reverse_to_turn_spot");
+  // [K-TURN 2026-12-21] How the robot turns around: spin (robot v2, in place) or k_turn (robot
+  // v1, Ackermann: forward and backward legs planned and driven by stuck recovery).
+  {
+    const auto mode = declare_parameter<std::string>("turn_mode", "spin");
+    if (mode == "k_turn") {
+      decision_params_.turn_mode = TurnMode::K_TURN;
+    } else {
+      if (mode != "spin") {
+        RCLCPP_ERROR(get_logger(), "[TURN-IN-PLACE] unknown turn_mode '%s'; using spin", mode.c_str());
+      }
+      decision_params_.turn_mode = TurnMode::SPIN;
+    }
+  }
+  decision_params_.k_turn_timeout_sec = declare_parameter<double>("k_turn.timeout_sec", 120.0);
+  decision_params_.k_turn_done_angle =
+    declare_parameter<double>("k_turn.done_angle_deg", 30.0) * kDegToRad;
+  decision_params_.k_turn_ack_timeout_sec =
+    declare_parameter<double>("k_turn.ack_timeout_sec", 3.0);
+  decision_params_.k_turn_max_attempts =
+    static_cast<int>(declare_parameter<int64_t>("k_turn.max_attempts", 3));
+  k_turn_goal_ahead_m_ = declare_parameter<double>("k_turn.goal_ahead_m", 0.0);
+  turnaround_status_timeout_sec_ = declare_parameter<double>("k_turn.status_timeout_sec", 1.0);
+  k_turn_controller_node_ =
+    declare_parameter<std::string>("k_turn.controller_node", k_turn_controller_node_);
+  k_turn_param_names_ = declare_parameter<std::vector<std::string>>(
+    "k_turn.controller_param_names", std::vector<std::string>{});
+  k_turn_param_values_ = declare_parameter<std::vector<double>>(
+    "k_turn.controller_param_values", std::vector<double>{});
+  k_turn_snapshot_file_ = declare_parameter<std::string>(
+    "k_turn.snapshot_file", "/tmp/turn_in_place_k_turn_controller_snapshot.txt");
+  // A YAML list cannot be empty and still typed, so [""] / [0.0] means "none".
+  if (k_turn_param_names_.size() == k_turn_param_values_.size()) {
+    std::vector<std::string> names;
+    std::vector<double> values;
+    for (size_t i = 0; i < k_turn_param_names_.size(); ++i) {
+      if (!k_turn_param_names_[i].empty()) {
+        names.push_back(k_turn_param_names_[i]);
+        values.push_back(k_turn_param_values_[i]);
+      }
+    }
+    k_turn_param_names_ = names;
+    k_turn_param_values_ = values;
+  }
+  if (k_turn_param_names_.size() != k_turn_param_values_.size()) {
+    RCLCPP_ERROR(
+      get_logger(),
+      "[TURN-IN-PLACE] k_turn.controller_param_names (%zu) and _values (%zu) differ in length; "
+      "no controller profile will be used",
+      k_turn_param_names_.size(), k_turn_param_values_.size());
+    k_turn_param_names_.clear();
+    k_turn_param_values_.clear();
+  }
   decision_.set_params(decision_params_);
 
   decision_rate_hz_ = declare_parameter<double>("decision_rate_hz");
@@ -146,6 +200,33 @@ TurnInPlaceSupervisorNode::TurnInPlaceSupervisorNode(const rclcpp::NodeOptions &
   pub_reverse_request_ =
     create_publisher<ReverseToTurnSpotRequest>("~/output/reverse_request", 1);
   pub_markers_ = create_publisher<visualization_msgs::msg::MarkerArray>("~/debug/markers", 1);
+  pub_turnaround_request_ =
+    create_publisher<TurnaroundRequest>("~/output/turnaround_request", 1);
+  sub_turnaround_status_ = create_subscription<TurnaroundStatus>(
+    "~/input/turnaround_status", 1, [this](const TurnaroundStatus::ConstSharedPtr msg) {
+      turnaround_status_ = msg;
+      turnaround_status_at_ = now();
+    });
+  // The k-turn controller profile.  A snapshot file left behind means this node died with the
+  // profile in force: put those values back first.
+  controller_params_ =
+    std::make_shared<rclcpp::AsyncParametersClient>(this, k_turn_controller_node_);
+  {
+    std::ifstream in(k_turn_snapshot_file_);
+    std::string name;
+    double value = 0.0;
+    while (in >> name >> value) {
+      profile_snapshot_.emplace_back(name, value);
+    }
+    if (!profile_snapshot_.empty()) {
+      startup_restore_pending_ = true;
+      RCLCPP_WARN(
+        get_logger(),
+        "[TURN-IN-PLACE] %s holds %zu controller values from a k-turn that never restored them; "
+        "putting them back",
+        k_turn_snapshot_file_.c_str(), profile_snapshot_.size());
+    }
+  }
 
   diagnostics_.setHardwareID("turn_in_place_supervisor");
   diagnostics_.add("turn_in_place", this, &TurnInPlaceSupervisorNode::diagnose);
@@ -497,7 +578,8 @@ void TurnInPlaceSupervisorNode::on_timer()
   if (in.route_changed) {
     turn_spot_.reset();
   }
-  in.speed = odom_ ? std::abs(odom_->twist.twist.linear.x) : 0.0;
+  in.velocity = odom_ ? odom_->twist.twist.linear.x : 0.0;
+  in.speed = std::abs(in.velocity);
 
   const double ego_yaw = odom_ ? tf2::getYaw(odom_->pose.pose.orientation) : 0.0;
   const auto route_yaw = route_heading_at_ego();
@@ -514,7 +596,7 @@ void TurnInPlaceSupervisorNode::on_timer()
                              state == SupervisorState::REQUEST_STOP;
   bool ccw_inside_road = false;
   bool cw_inside_road = false;
-  if (in.route_valid && turn_relevant) {
+  if (in.route_valid && turn_relevant && decision_params_.turn_mode == TurnMode::SPIN) {
     const double ccw = rotation_in_direction(ego_yaw, in.route_yaw, kDirectionCcw);
     const double cw = -rotation_in_direction(ego_yaw, in.route_yaw, kDirectionCw);
     const auto c = rotation_centre_in_map();
@@ -543,6 +625,7 @@ void TurnInPlaceSupervisorNode::on_timer()
   const bool search_due = in.now - last_spot_search_time_ >= spot_research_period_sec_;
   if (
     search_due && ((state == SupervisorState::CHECK_CLEARANCE && in.road_blocks_both) ||
+                   state == SupervisorState::K_TURNING ||
                    (reversing && !last_output_.reverse_to_spot))) {
     turn_spot_ = search_turn_spot();
     last_spot_search_time_ = in.now;
@@ -584,8 +667,29 @@ void TurnInPlaceSupervisorNode::on_timer()
     in.executor_state = static_cast<ExecutorState>(executor_status_->state);
   }
 
+  // [K-TURN] The controller profile follows the previous cycle's ask (the decision holds the
+  // robot until it reports the profile in force), and so does the turnaround status.
+  in.k_turn_profile_ready = update_controller_profile(last_output_.k_turn_profile);
+  in.turnaround_fresh =
+    turnaround_status_ && turnaround_status_->id == last_output_.turnaround_id &&
+    last_output_.turnaround_active &&
+    (now() - turnaround_status_at_).seconds() <= turnaround_status_timeout_sec_;
+  if (in.turnaround_fresh) {
+    in.turnaround_state = static_cast<TurnaroundState>(turnaround_status_->state);
+  }
+
   const auto previous_state = decision_.state();
   const auto out = decision_.step(in);
+  if (out.state == SupervisorState::K_TURNING && turnaround_goal_id_ != out.turnaround_id) {
+    turnaround_goal_ = turnaround_goal(in.route_yaw);
+    turnaround_goal_id_ = out.turnaround_id;
+  }
+  if (out.state == SupervisorState::K_TURNING && in.turnaround_fresh &&
+      in.turnaround_state == TurnaroundState::FAILED) {
+    RCLCPP_WARN(
+      get_logger(), "[TURN-IN-PLACE] stuck recovery: turnaround %u failed: %s",
+      turnaround_status_->id, turnaround_status_->reason.c_str());
+  }
   if (out.state != previous_state) {
     RCLCPP_INFO(
       get_logger(),
@@ -603,6 +707,10 @@ void TurnInPlaceSupervisorNode::on_timer()
 
   publish_hold(out.hold_vehicle);
   publish_reverse_request(out);
+  publish_turnaround_request(out);
+  if (out.state != SupervisorState::K_TURNING) {
+    update_controller_profile(false);  // restore on this very cycle, whatever the exit
+  }
 
   TurnInPlaceCommand command;
   command.stamp = now();
@@ -629,6 +737,193 @@ void TurnInPlaceSupervisorNode::on_timer()
 
   publish_markers(in, out);
   diagnostics_.force_update();
+}
+
+std::optional<geometry_msgs::msg::Pose> TurnInPlaceSupervisorNode::turnaround_goal(
+  const double route_yaw)
+{
+  // Where the k-turn should end: on the route centreline beside where the robot stands (plus
+  // k_turn.goal_ahead_m the way the route runs), facing the way the route runs.
+  if (!map_ready_ || !odom_ || !window_ || !window_->valid) {
+    return std::nullopt;
+  }
+  const auto map = route_handler_.getLaneletMapPtr();
+  if (!map || !map->laneletLayer.exists(window_->ego_lanelet_id)) {
+    return std::nullopt;
+  }
+  const auto lanelet = route_handler_.getLaneletsFromId(window_->ego_lanelet_id);
+  auto pose = lanelet::utils::getClosestCenterPose(lanelet, odom_->pose.pose.position);
+  pose.position.x += k_turn_goal_ahead_m_ * std::cos(route_yaw);
+  pose.position.y += k_turn_goal_ahead_m_ * std::sin(route_yaw);
+  pose.orientation.x = 0.0;
+  pose.orientation.y = 0.0;
+  pose.orientation.z = std::sin(0.5 * route_yaw);
+  pose.orientation.w = std::cos(0.5 * route_yaw);
+  return pose;
+}
+
+void TurnInPlaceSupervisorNode::publish_turnaround_request(const DecisionOutput & out)
+{
+  TurnaroundRequest msg;
+  msg.header.stamp = now();
+  msg.header.frame_id = "map";
+  msg.id = out.turnaround_id;
+  msg.active = out.turnaround_active && turnaround_goal_.has_value();
+  if (turnaround_goal_) {
+    msg.goal = *turnaround_goal_;
+  }
+  if (out.turnaround_active && !turnaround_goal_) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 2000,
+      "[TURN-IN-PLACE] k-turn requested but no goal pose (no route window / ego lanelet)");
+  }
+  pub_turnaround_request_->publish(msg);
+}
+
+void TurnInPlaceSupervisorNode::restore_controller_profile(
+  const std::vector<rclcpp::Parameter> & values, const char * why)
+{
+  if (values.empty()) {
+    return;
+  }
+  controller_params_->set_parameters(
+    values, [this, values, why](
+              std::shared_future<std::vector<rcl_interfaces::msg::SetParametersResult>> f) {
+      bool ok = f.valid();
+      if (ok) {
+        for (const auto & r : f.get()) {
+          ok = ok && r.successful;
+        }
+      }
+      if (ok) {
+        std::remove(k_turn_snapshot_file_.c_str());
+        RCLCPP_INFO(
+          get_logger(), "[TURN-IN-PLACE] controller profile restored (%s): %zu values", why,
+          values.size());
+      } else {
+        RCLCPP_ERROR(
+          get_logger(),
+          "[TURN-IN-PLACE] restoring the controller profile FAILED (%s); %s keeps the values, "
+          "retrying",
+          why, k_turn_snapshot_file_.c_str());
+        startup_restore_pending_ = true;
+        profile_snapshot_ = values;
+      }
+    });
+}
+
+bool TurnInPlaceSupervisorNode::update_controller_profile(const bool want)
+{
+  if (k_turn_param_names_.empty() && !startup_restore_pending_) {
+    return want;  // no profile configured: nothing to wait for
+  }
+  const bool service_ready = controller_params_->service_is_ready();
+  if (startup_restore_pending_) {
+    if (!service_ready) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000,
+        "[TURN-IN-PLACE] waiting for %s to restore its controller values",
+        k_turn_controller_node_.c_str());
+      return false;
+    }
+    startup_restore_pending_ = false;
+    const auto values = profile_snapshot_;
+    profile_snapshot_.clear();
+    restore_controller_profile(values, "left over from an earlier k-turn");
+    return false;
+  }
+  if (!want) {
+    if (profile_state_ != ProfileState::NORMAL) {
+      // SNAPSHOT/SETTING in flight: their callbacks see NORMAL and undo what they did.
+      if (profile_state_ == ProfileState::ACTIVE) {
+        restore_controller_profile(profile_snapshot_, "k-turn over");
+      }
+      profile_state_ = ProfileState::NORMAL;
+    }
+    return false;
+  }
+  if (profile_state_ == ProfileState::ACTIVE) {
+    return true;
+  }
+  if (profile_state_ != ProfileState::NORMAL) {
+    return false;  // in flight
+  }
+  if (!service_ready) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 2000,
+      "[TURN-IN-PLACE] k-turn: parameter service of %s not available",
+      k_turn_controller_node_.c_str());
+    return false;
+  }
+  profile_state_ = ProfileState::SNAPSHOT;
+  controller_params_->get_parameters(
+    k_turn_param_names_, [this](std::shared_future<std::vector<rclcpp::Parameter>> f) {
+      if (profile_state_ != ProfileState::SNAPSHOT) {
+        return;  // cancelled meanwhile; nothing was changed yet
+      }
+      std::vector<rclcpp::Parameter> snapshot;
+      if (f.valid()) {
+        for (const auto & p : f.get()) {
+          if (p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) {
+            snapshot.push_back(p);
+          }
+        }
+      }
+      if (snapshot.size() != k_turn_param_names_.size()) {
+        RCLCPP_ERROR(
+          get_logger(),
+          "[TURN-IN-PLACE] k-turn: read %zu of %zu controller parameters as doubles; not "
+          "changing the profile",
+          snapshot.size(), k_turn_param_names_.size());
+        profile_state_ = ProfileState::NORMAL;
+        return;
+      }
+      profile_snapshot_ = snapshot;
+      {
+        std::ofstream out(k_turn_snapshot_file_, std::ios::trunc);
+        out.precision(17);
+        for (const auto & p : snapshot) {
+          out << p.get_name() << " " << p.as_double() << "\n";
+        }
+      }
+      std::vector<rclcpp::Parameter> overrides;
+      for (size_t i = 0; i < k_turn_param_names_.size(); ++i) {
+        overrides.emplace_back(k_turn_param_names_[i], k_turn_param_values_[i]);
+      }
+      profile_state_ = ProfileState::SETTING;
+      controller_params_->set_parameters(
+        overrides,
+        [this](std::shared_future<std::vector<rcl_interfaces::msg::SetParametersResult>> g) {
+          bool ok = g.valid();
+          std::string why;
+          if (ok) {
+            for (const auto & r : g.get()) {
+              if (!r.successful) {
+                ok = false;
+                why = r.reason;
+              }
+            }
+          }
+          if (profile_state_ != ProfileState::SETTING) {
+            // The k-turn ended while this was in flight: undo it.
+            restore_controller_profile(profile_snapshot_, "k-turn ended while setting");
+            return;
+          }
+          if (!ok) {
+            RCLCPP_ERROR(
+              get_logger(), "[TURN-IN-PLACE] k-turn: setting the controller profile failed: %s",
+              why.c_str());
+            restore_controller_profile(profile_snapshot_, "partial set");
+            profile_state_ = ProfileState::NORMAL;
+            return;
+          }
+          RCLCPP_INFO(
+            get_logger(), "[TURN-IN-PLACE] k-turn controller profile in force (%zu values)",
+            k_turn_param_names_.size());
+          profile_state_ = ProfileState::ACTIVE;
+        });
+    });
+  return false;
 }
 
 void TurnInPlaceSupervisorNode::publish_markers(

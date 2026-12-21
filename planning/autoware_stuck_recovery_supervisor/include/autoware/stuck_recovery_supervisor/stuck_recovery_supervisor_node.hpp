@@ -32,12 +32,15 @@
 #include <autoware_internal_planning_msgs/msg/planning_factor_array.hpp>
 #include <autoware_internal_planning_msgs/msg/scenario.hpp>
 #include <autoware_active_route_window_msgs/msg/active_route_window.hpp>
+#include <autoware_perception_msgs/msg/predicted_objects.hpp>
 #include <autoware_planning_msgs/msg/lanelet_route.hpp>
 #include <autoware_planning_msgs/msg/trajectory.hpp>
 #include <autoware_stuck_recovery_msgs/msg/recovery_state.hpp>
 #include <autoware_stuck_recovery_msgs/msg/stuck_diagnosis.hpp>
 #include <autoware_stuck_recovery_msgs/srv/force_recovery.hpp>
 #include <autoware_turn_in_place_msgs/msg/turn_in_place_supervisor_state.hpp>
+#include <autoware_turn_in_place_msgs/msg/turnaround_request.hpp>
+#include <autoware_turn_in_place_msgs/msg/turnaround_status.hpp>
 #include <autoware_vehicle_msgs/msg/control_mode_report.hpp>
 #include <autoware_vehicle_msgs/msg/gear_report.hpp>
 #include <autoware_vehicle_msgs/msg/velocity_report.hpp>
@@ -239,6 +242,18 @@ private:
     // costmap; if the world has since put something in it, stop rather than drive it.
     double aeb_lookahead_m{1.5};
     double aeb_margin_m{0.05};
+    // [PEDESTRIAN-AEB 2026-12-21] Pedestrian brake, from the object list (not the costmap).
+    // The costmap brake forgives whatever the robot already stands on, so a person walking
+    // into the robot was never braked for (sim, k-turn: the robot drove on with a pedestrian
+    // inside its footprint).  Brake at once when a pedestrian -- now, or where it will be within
+    // predict_sec at its own velocity -- is closer than stop_distance_m to the robot or to the
+    // relayed plan within aeb_lookahead_m.  Nothing is forgiven.
+    bool pedestrian_aeb_enable{true};
+    std::string topic_objects{"/perception/object_recognition/objects"};
+    std::vector<int64_t> pedestrian_aeb_labels{7};  // ObjectClassification labels (7 PEDESTRIAN)
+    double pedestrian_aeb_stop_distance_m{0.5};
+    double pedestrian_aeb_predict_sec{1.0};
+    double pedestrian_aeb_objects_timeout_sec{1.0};
     // Ignore anything this close: the robot is already there, and the planner accepted
     // that clearance when it produced the plan.  Without this the brake latches on the
     // inflation around the robot and it can never move at all.
@@ -468,6 +483,24 @@ private:
     bool respect_turn_in_place{true};
     /// A holding state older than this no longer gates (its publisher is gone).
     double turn_in_place_state_timeout_sec{2.0};
+
+    // [K-TURN 2026-12-21] Turnaround episodes, asked for by the turn-in-place supervisor in
+    // turn_mode k_turn (robot v1, which cannot spin): RECOVERY driven to a given goal pose
+    // with the freespace preset `turnaround_preset`, any number of direction changes up to
+    // turnaround_max_direction_changes, no mission-direction rule and no reference path.
+    bool turnaround_enable{false};
+    std::string turnaround_preset{"turnaround"};
+    std::string topic_turnaround_request{"/planning/turn_in_place/turnaround_request"};
+    std::string topic_turnaround_status{"/planning/turn_in_place/turnaround_status"};
+    int turnaround_max_direction_changes{6};
+    double turnaround_min_leg_length_m{0.5};
+    double turnaround_goal_position_tolerance_m{0.8};
+    double turnaround_goal_yaw_tolerance_rad{0.17};
+    double turnaround_timeout_sec{120.0};
+    /// Standing still this long with no plan to drive gives up (freespace found none).
+    double turnaround_standstill_timeout_sec{15.0};
+    double turnaround_cooldown_sec{1.0};
+    double turnaround_request_timeout_sec{1.0};
   };
 
   // ------------------------------------------------------------------
@@ -484,6 +517,12 @@ private:
   void step_recovery();
   void step_blocked();
   void step_cooldown();
+  // [K-TURN 2026-12-21]
+  void handle_turnaround_request();
+  void start_turnaround(const autoware_turn_in_place_msgs::msg::TurnaroundRequest & req);
+  void step_turnaround();
+  void finish_turnaround(uint8_t state, const std::string & reason);
+  void publish_turnaround_status();
   /// Give up on this episode: record why, and go to COOLDOWN so the next one starts fresh.
   void abort_episode(const std::string & why);
   /// SUSPECT -> RECOVERY in recovery mode, PROBE bypassed.  The first escape goal is chosen by
@@ -653,6 +692,8 @@ private:
   bool excursion_exceeded() const;
   /// Would following this plan drive into something the costmap now shows?
   bool recovery_path_is_blocked(const autoware_planning_msgs::msg::Trajectory & traj);
+  /// [PEDESTRIAN-AEB] A pedestrian (now or predicted) too close to the robot or the plan ahead.
+  bool pedestrian_is_close(const autoware_planning_msgs::msg::Trajectory & traj);
   /// Direction the MISSION travels in, in the robot's own frame: +1 when the robot drives
   /// nose-first (forward motion mode), -1 when it drives backwards along the route
   /// (reverse motion mode).  One definition, used everywhere, so both motion modes go
@@ -955,6 +996,8 @@ private:
   std::vector<size_t> adopted_reversing_{};
   size_t seg_prev_{0};
   size_t seg_target_{0};
+  /// When the segment being driven started (plan adopted or cusp passed).
+  rclcpp::Time seg_since_{0, 0, RCL_ROS_TIME};
   /// [PLAN-HOLD] When the plan in hand was adopted, and the goal publication it answers.
   rclcpp::Time adopted_at_{0, 0, RCL_ROS_TIME};
   rclcpp::Time adopted_route_at_{0, 0, RCL_ROS_TIME};
@@ -967,6 +1010,8 @@ private:
   std::optional<rclcpp::Time> aeb_raw_since_{};
   std::optional<rclcpp::Time> aeb_clear_since_{};
   bool aeb_immediate_{false};
+  autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr objects_{};
+  rclcpp::Time objects_at_{0, 0, RCL_ROS_TIME};
   bool overspeed_braking_{false};
   /// Furthest the robot has got along the reference path this episode, kept as a pose so
   /// it survives the reference path being recaptured.
@@ -1016,9 +1061,22 @@ private:
   rclcpp::Subscription<autoware_internal_debug_msgs::msg::Int32Stamped>::SharedPtr
     sub_road_crossing_{};
   rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr sub_emergency_{};
+  rclcpp::Subscription<autoware_perception_msgs::msg::PredictedObjects>::SharedPtr sub_objects_{};
   rclcpp::Subscription<std_msgs::msg::Int16>::SharedPtr sub_robot_fsm_{};
   rclcpp::Subscription<autoware_turn_in_place_msgs::msg::TurnInPlaceSupervisorState>::SharedPtr
     sub_turn_in_place_state_{};  // [TURN-IN-PLACE 2026-11-05]
+  // [K-TURN 2026-12-21]
+  rclcpp::Subscription<autoware_turn_in_place_msgs::msg::TurnaroundRequest>::SharedPtr
+    sub_turnaround_request_{};
+  rclcpp::Publisher<autoware_turn_in_place_msgs::msg::TurnaroundStatus>::SharedPtr
+    pub_turnaround_status_{};
+  autoware_turn_in_place_msgs::msg::TurnaroundRequest::ConstSharedPtr turnaround_request_{};
+  rclcpp::Time turnaround_request_at_{0, 0, RCL_ROS_TIME};
+  bool turnaround_{false};  // the open RECOVERY episode is a turnaround
+  uint32_t turnaround_id_{0};
+  uint8_t turnaround_state_{0};  // TurnaroundStatus.state of turnaround_id_
+  std::string turnaround_reason_{};
+  geometry_msgs::msg::Pose turnaround_goal_{};
   std::vector<rclcpp::Subscription<autoware_internal_planning_msgs::msg::PlanningFactorArray>::
                 SharedPtr>
     sub_factors_{};

@@ -31,6 +31,23 @@ enum class SupervisorState : uint8_t {
   COOLDOWN = 4,
   ERROR = 5,
   REVERSING_TO_TURN_SPOT = 6,
+  // [K-TURN 2026-12-21] turn_mode k_turn: stuck recovery turns the robot around with forward
+  // and backward legs (A*), for a chassis that cannot spin in place (robot v1).
+  K_TURNING = 7,
+};
+
+/// How the robot is turned around.
+enum class TurnMode : uint8_t {
+  SPIN = 0,    // in place, steering mode HOLONOMIC (robot v2)
+  K_TURN = 1,  // forward and backward legs planned by stuck recovery's A* (robot v1, Ackermann)
+};
+
+/// TurnaroundStatus.state, as stuck recovery reports it.
+enum class TurnaroundState : uint8_t {
+  IDLE = 0,
+  ACTIVE = 1,
+  DONE = 2,
+  FAILED = 3,
 };
 
 // Values match autoware_turn_in_place_msgs/TurnInPlaceStatus.
@@ -58,6 +75,18 @@ struct DecisionParams
   // When the road is too narrow to turn here, back up along the route (towards the goal) to the
   // first spot wide enough, or all the way to the goal when there is none.
   bool enable_reverse_to_turn_spot{true};
+  TurnMode turn_mode{TurnMode::SPIN};
+  /// k_turn: the whole turnaround (planning and driving) gives up after this long.
+  double k_turn_timeout_sec{120.0};
+  /// k_turn: stuck recovery has to report the request as ACTIVE within this long.
+  double k_turn_ack_timeout_sec{3.0};
+  /// k_turn: turnarounds tried per trigger before ERROR (a retry follows a failed one, or one
+  /// that ended short of the route heading).
+  int k_turn_max_attempts{3};
+  /// k_turn: |yaw error| that counts as turned around.  Looser than done_angle: a car-like
+  /// robot facing the route within this drives off and lane driving takes the rest out, where
+  /// insisting on done_angle costs more cusps than the remaining error is worth.
+  double k_turn_done_angle{30.0 * 3.14159265358979323846 / 180.0};
 };
 
 // One decision cycle's view of the world.
@@ -70,6 +99,7 @@ struct DecisionInput
   double yaw_error{0.0};       // [rad] route heading - body heading, normalized
   double route_yaw{0.0};       // [rad] route heading at ego (map frame)
   double speed{0.0};           // [m/s] |longitudinal velocity|
+  double velocity{0.0};        // [m/s] signed longitudinal velocity (+ forward)
   bool ccw_clear{false};       // turning counter-clockwise to route_yaw sweeps no obstacle
   bool cw_clear{false};        // turning clockwise to route_yaw sweeps no obstacle
   // Both directions leave the road area (lanelets): no waiting will make room here.
@@ -78,6 +108,11 @@ struct DecisionInput
   bool at_turn_spot{false};     // reversing: ego reached that spot and stands still
   bool executor_fresh{false};  // an executor status arrived recently
   ExecutorState executor_state{ExecutorState::IDLE};
+  // k_turn: the controller profile for the turnaround is in force (or none is configured).
+  bool k_turn_profile_ready{false};
+  // k_turn: stuck recovery's report on the CURRENT request (fresh, same id).
+  bool turnaround_fresh{false};
+  TurnaroundState turnaround_state{TurnaroundState::IDLE};
 };
 
 struct DecisionOutput
@@ -89,6 +124,9 @@ struct DecisionOutput
   int direction{0};            // kDirectionCcw / kDirectionCw, 0 when not turning
   bool reverse_active{false};  // ask reverse_lane_follow to back up along the route
   bool reverse_to_spot{false};  // ... and stop at the turn spot (else go on to the goal)
+  bool k_turn_profile{false};   // k_turn: put the controller's turnaround profile in force
+  bool turnaround_active{false};  // k_turn: ask stuck recovery for the turnaround
+  uint32_t turnaround_id{0};    // k_turn: id of that request (new id = new request)
   std::string reason;
 };
 
@@ -116,6 +154,11 @@ private:
   bool reverse_to_spot_{false};
   double target_yaw_{0.0};
   int direction_{0};
+  // k_turn
+  int k_turn_attempts_{0};
+  uint32_t turnaround_id_{0};
+  bool turnaround_requested_{false};  // the profile is in force and the request is out
+  bool cooldown_hold_{true};          // COOLDOWN holds the vehicle (not after a moving hand-over)
 };
 
 }  // namespace autoware::turn_in_place_supervisor

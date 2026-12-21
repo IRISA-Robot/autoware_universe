@@ -32,6 +32,8 @@
 #include <autoware_turn_in_place_msgs/msg/turn_in_place_command.hpp>
 #include <autoware_turn_in_place_msgs/msg/turn_in_place_status.hpp>
 #include <autoware_turn_in_place_msgs/msg/turn_in_place_supervisor_state.hpp>
+#include <autoware_turn_in_place_msgs/msg/turnaround_request.hpp>
+#include <autoware_turn_in_place_msgs/msg/turnaround_status.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -72,6 +74,8 @@ private:
   using TurnInPlaceCommand = autoware_turn_in_place_msgs::msg::TurnInPlaceCommand;
   using TurnInPlaceStatus = autoware_turn_in_place_msgs::msg::TurnInPlaceStatus;
   using TurnInPlaceSupervisorState = autoware_turn_in_place_msgs::msg::TurnInPlaceSupervisorState;
+  using TurnaroundRequest = autoware_turn_in_place_msgs::msg::TurnaroundRequest;
+  using TurnaroundStatus = autoware_turn_in_place_msgs::msg::TurnaroundStatus;
 
   // A road lanelet's polygon in the map frame, with its bounding box for cheap culling.
   struct RoadPolygon
@@ -103,6 +107,13 @@ private:
   std::optional<TurnSpot> search_turn_spot();
   void publish_hold(bool hold);
   void publish_reverse_request(const DecisionOutput & out);
+  // [K-TURN 2026-12-21]
+  std::optional<geometry_msgs::msg::Pose> turnaround_goal(double route_yaw);
+  void publish_turnaround_request(const DecisionOutput & out);
+  /// Puts the controller's k-turn profile in force while `want`, and the values it replaced
+  /// back afterwards.  Returns whether the profile is in force (true at once with none set).
+  bool update_controller_profile(bool want);
+  void restore_controller_profile(const std::vector<rclcpp::Parameter> & values, const char * why);
   void publish_markers(const DecisionInput & in, const DecisionOutput & out);
   void diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat);
   geometry_msgs::msg::Point rotation_centre_in_map() const;
@@ -128,6 +139,22 @@ private:
   double spot_stop_overshoot_m_{0.7};
   double spot_settle_sec_{1.0};
   std::optional<double> stopped_since_;
+  // [K-TURN 2026-12-21]
+  std::string k_turn_controller_node_{"/control/trajectory_follower/controller_node_exe"};
+  std::vector<std::string> k_turn_param_names_;
+  std::vector<double> k_turn_param_values_;
+  std::string k_turn_snapshot_file_;
+  double turnaround_status_timeout_sec_{1.0};
+  double k_turn_goal_ahead_m_{0.0};
+  enum class ProfileState { NORMAL, SNAPSHOT, SETTING, ACTIVE };
+  ProfileState profile_state_{ProfileState::NORMAL};
+  std::vector<rclcpp::Parameter> profile_snapshot_;
+  bool startup_restore_pending_{false};
+  std::shared_ptr<rclcpp::AsyncParametersClient> controller_params_;
+  std::optional<geometry_msgs::msg::Pose> turnaround_goal_;
+  uint32_t turnaround_goal_id_{0};
+  TurnaroundStatus::ConstSharedPtr turnaround_status_;
+  rclcpp::Time turnaround_status_at_{0, 0, RCL_ROS_TIME};
   std::string base_frame_{"base_link"};
   std::string velocity_limit_sender_{"turn_in_place"};
   Footprint footprint_;  // relative to the rotation centre
@@ -163,6 +190,8 @@ private:
   rclcpp::Subscription<OperationModeState>::SharedPtr sub_operation_mode_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_pointcloud_;
   rclcpp::Subscription<TurnInPlaceStatus>::SharedPtr sub_executor_status_;
+  rclcpp::Subscription<TurnaroundStatus>::SharedPtr sub_turnaround_status_;
+  rclcpp::Publisher<TurnaroundRequest>::SharedPtr pub_turnaround_request_;
 
   rclcpp::Publisher<TurnInPlaceCommand>::SharedPtr pub_command_;
   rclcpp::Publisher<TurnInPlaceSupervisorState>::SharedPtr pub_state_;

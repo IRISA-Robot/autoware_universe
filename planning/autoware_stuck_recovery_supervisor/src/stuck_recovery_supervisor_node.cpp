@@ -186,6 +186,16 @@ void StuckRecoverySupervisorNode::load_parameters()
     declare_parameter<double>("rejoin_lateral_tolerance_m", 0.5);
   p.aeb_lookahead_m = declare_parameter<double>("aeb_lookahead_m", 1.5);
   p.aeb_margin_m = declare_parameter<double>("aeb_margin_m", 0.05);
+  p.pedestrian_aeb_enable = declare_parameter<bool>("pedestrian_aeb.enable", true);
+  p.topic_objects =
+    declare_parameter<std::string>("pedestrian_aeb.topic_objects", p.topic_objects);
+  p.pedestrian_aeb_labels =
+    declare_parameter<std::vector<int64_t>>("pedestrian_aeb.labels", p.pedestrian_aeb_labels);
+  p.pedestrian_aeb_stop_distance_m =
+    declare_parameter<double>("pedestrian_aeb.stop_distance_m", 0.5);
+  p.pedestrian_aeb_predict_sec = declare_parameter<double>("pedestrian_aeb.predict_sec", 1.0);
+  p.pedestrian_aeb_objects_timeout_sec =
+    declare_parameter<double>("pedestrian_aeb.objects_timeout_sec", 1.0);
   p.aeb_skip_ahead_m = declare_parameter<double>("aeb_skip_ahead_m", 0.3);
   p.aeb_max_deviation_m = declare_parameter<double>("aeb_max_deviation_m", 0.6);
   p.aeb_occupancy_threshold =
@@ -335,6 +345,28 @@ void StuckRecoverySupervisorNode::load_parameters()
   p.respect_turn_in_place = declare_parameter<bool>("respect_turn_in_place", true);
   p.turn_in_place_state_timeout_sec =
     declare_parameter<double>("turn_in_place_state_timeout_sec", 2.0);
+  p.turnaround_enable = declare_parameter<bool>("turnaround.enable", p.turnaround_enable);
+  p.turnaround_preset = declare_parameter<std::string>("turnaround.preset", p.turnaround_preset);
+  p.topic_turnaround_request =
+    declare_parameter<std::string>("turnaround.request_topic", p.topic_turnaround_request);
+  p.topic_turnaround_status =
+    declare_parameter<std::string>("turnaround.status_topic", p.topic_turnaround_status);
+  p.turnaround_max_direction_changes = static_cast<int>(declare_parameter<int64_t>(
+    "turnaround.max_direction_changes", p.turnaround_max_direction_changes));
+  p.turnaround_min_leg_length_m =
+    declare_parameter<double>("turnaround.min_leg_length_m", p.turnaround_min_leg_length_m);
+  p.turnaround_goal_position_tolerance_m = declare_parameter<double>(
+    "turnaround.goal_position_tolerance_m", p.turnaround_goal_position_tolerance_m);
+  p.turnaround_goal_yaw_tolerance_rad = declare_parameter<double>(
+    "turnaround.goal_yaw_tolerance_rad", p.turnaround_goal_yaw_tolerance_rad);
+  p.turnaround_timeout_sec =
+    declare_parameter<double>("turnaround.timeout_sec", p.turnaround_timeout_sec);
+  p.turnaround_standstill_timeout_sec = declare_parameter<double>(
+    "turnaround.standstill_timeout_sec", p.turnaround_standstill_timeout_sec);
+  p.turnaround_cooldown_sec =
+    declare_parameter<double>("turnaround.cooldown_sec", p.turnaround_cooldown_sec);
+  p.turnaround_request_timeout_sec = declare_parameter<double>(
+    "turnaround.request_timeout_sec", p.turnaround_request_timeout_sec);
   if (const auto parsed = parse_mission_direction(p.mission_direction)) {
     mission_direction_ = *parsed;
   } else {
@@ -537,6 +569,14 @@ void StuckRecoverySupervisorNode::setup_interfaces()
     [this](const autoware_internal_debug_msgs::msg::Int32Stamped::ConstSharedPtr msg) {
       road_crossing_state_ = msg;
     });
+  if (param_.pedestrian_aeb_enable) {
+    sub_objects_ = create_subscription<autoware_perception_msgs::msg::PredictedObjects>(
+      param_.topic_objects, qos,
+      [this](const autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr msg) {
+        objects_ = msg;
+        objects_at_ = this->now();
+      });
+  }
   sub_emergency_ = create_subscription<std_msgs::msg::UInt8>(
     param_.topic_emergency_code, qos,
     [this](const std_msgs::msg::UInt8::ConstSharedPtr msg) { emergency_code_ = msg->data; });
@@ -555,6 +595,16 @@ void StuckRecoverySupervisorNode::setup_interfaces()
         turn_in_place_state_ = msg;
         turn_in_place_received_at_ = this->now();
       });
+  // [K-TURN 2026-12-21]
+  sub_turnaround_request_ =
+    create_subscription<autoware_turn_in_place_msgs::msg::TurnaroundRequest>(
+      param_.topic_turnaround_request, qos,
+      [this](const autoware_turn_in_place_msgs::msg::TurnaroundRequest::ConstSharedPtr msg) {
+        turnaround_request_ = msg;
+        turnaround_request_at_ = this->now();
+      });
+  pub_turnaround_status_ = create_publisher<autoware_turn_in_place_msgs::msg::TurnaroundStatus>(
+    param_.topic_turnaround_status, qos);
 
   // Planning factors are the only way to learn *who* asked for the stop.  Topic
   // names follow planning_factor_interface.hpp: "/planning/planning_factors/" + name.
@@ -670,6 +720,7 @@ void StuckRecoverySupervisorNode::on_timer()
   }
 
   update_crossing_fence_latch();
+  handle_turnaround_request();
 
   switch (state_) {
     case State::NOMINAL:
@@ -723,6 +774,7 @@ void StuckRecoverySupervisorNode::on_timer()
   relay_recovery_trajectory();
   publish_outputs();
   publish_markers();
+  publish_turnaround_status();
 }
 
 void StuckRecoverySupervisorNode::update_motion()
@@ -1380,6 +1432,22 @@ void StuckRecoverySupervisorNode::transition(State next, const std::string & rea
   RCLCPP_INFO(
     get_logger(), "[episode %u] %s -> %s (%s)", episode_id_, state_name(state_).c_str(),
     state_name(next).c_str(), reason.c_str());
+  if (turnaround_ && state_ == State::RECOVERY && next != State::RECOVERY) {
+    // Every exit from a turnaround episode reports; an exit that did not say how it went
+    // (abort_episode(), a mission reset, the turn supervisor standing us down) failed.
+    if (turnaround_state_ == autoware_turn_in_place_msgs::msg::TurnaroundStatus::ACTIVE) {
+      // [K-TURN HANDOVER] The turn supervisor withdrawing this very request (it faces the
+      // route) is the turnaround done, even when its gate stands us down before the withdrawal
+      // is read in handle_turnaround_request().
+      const bool handed_back = turnaround_request_ && !turnaround_request_->active &&
+                               turnaround_request_->id == turnaround_id_;
+      turnaround_state_ = handed_back ? autoware_turn_in_place_msgs::msg::TurnaroundStatus::DONE
+                                      : autoware_turn_in_place_msgs::msg::TurnaroundStatus::FAILED;
+      turnaround_reason_ =
+        handed_back ? "handed back by the turn supervisor (facing the route)" : reason;
+    }
+    turnaround_ = false;
+  }
   state_ = next;
   state_since_ = this->now();
   aeb_holding_ = false;
@@ -1853,6 +1921,10 @@ void StuckRecoverySupervisorNode::step_probe()
 
 void StuckRecoverySupervisorNode::step_recovery()
 {
+  if (turnaround_) {
+    step_turnaround();
+    return;
+  }
   const auto now = this->now();
 
   // --- abort conditions, checked before anything else -----------------------
@@ -2745,7 +2817,8 @@ bool StuckRecoverySupervisorNode::aeb_brake(const autoware_planning_msgs::msg::T
   // once.
   const auto now = this->now();
   aeb_immediate_ = false;
-  const bool raw = recovery_path_is_blocked(traj);
+  // A pedestrian brakes at once (no onset); the costmap check runs only when none does.
+  const bool raw = pedestrian_is_close(traj) || recovery_path_is_blocked(traj);
   if (raw) {
     if (!aeb_raw_since_) {
       aeb_raw_since_ = now;
@@ -3154,6 +3227,198 @@ void StuckRecoverySupervisorNode::step_blocked()
     capture_reference_path();
     transition(State::PROBE, "re-measuring the corridor after being blocked");
   }
+}
+
+void StuckRecoverySupervisorNode::handle_turnaround_request()
+{
+  using Status = autoware_turn_in_place_msgs::msg::TurnaroundStatus;
+  const auto now = this->now();
+  const bool fresh =
+    turnaround_request_ &&
+    (now - turnaround_request_at_).seconds() <= param_.turnaround_request_timeout_sec;
+  const bool wanted = fresh && turnaround_request_->active;
+
+  if (turnaround_) {
+    if (!wanted || turnaround_request_->id != turnaround_id_) {
+      // [K-TURN HANDOVER 2026-12-21] The turn supervisor withdraws its request as soon as the
+      // robot faces the route (on a forward leg or at a stop): that is the turnaround done, not
+      // abandoned.  A request superseded by another id, or gone stale, is a failure.
+      if (fresh && !turnaround_request_->active && turnaround_request_->id == turnaround_id_) {
+        finish_turnaround(Status::DONE, "handed back by the turn supervisor (facing the route)");
+      } else {
+        finish_turnaround(Status::FAILED, "turnaround request withdrawn");
+      }
+      return;
+    }
+    return;
+  }
+  if (!wanted) {
+    return;
+  }
+  const auto & req = *turnaround_request_;
+  if (req.id == turnaround_id_ && turnaround_state_ != Status::IDLE) {
+    return;  // already answered (DONE or FAILED); a retry comes with a new id
+  }
+  turnaround_id_ = req.id;
+  const auto refuse = [&](const std::string & why) {
+    turnaround_state_ = Status::FAILED;
+    turnaround_reason_ = why;
+    RCLCPP_WARN(get_logger(), "[TURNAROUND %u] refused: %s", req.id, why.c_str());
+  };
+  if (!param_.turnaround_enable) {
+    return refuse("turnaround.enable is false");
+  }
+  if (mode_ != Mode::RECOVERY) {
+    return refuse("stuck recovery mode is not 'recovery' (it cannot drive)");
+  }
+  if (!odom_) {
+    return refuse("no odometry");
+  }
+  if (!is_operational()) {
+    return refuse("not in autonomous mode");
+  }
+  if (state_ == State::RECOVERY || state_ == State::TRANSIT) {
+    return refuse("a recovery episode is driving");
+  }
+  start_turnaround(req);
+}
+
+void StuckRecoverySupervisorNode::start_turnaround(
+  const autoware_turn_in_place_msgs::msg::TurnaroundRequest & req)
+{
+  using Status = autoware_turn_in_place_msgs::msg::TurnaroundStatus;
+  size_t preset = presets_.size();
+  for (size_t i = 0; i < presets_.size(); ++i) {
+    if (presets_[i].name == param_.turnaround_preset) {
+      preset = i;
+    }
+  }
+  if (preset == presets_.size()) {
+    turnaround_state_ = Status::FAILED;
+    turnaround_reason_ = "no recovery preset named '" + param_.turnaround_preset + "'";
+    RCLCPP_ERROR(get_logger(), "[TURNAROUND %u] %s", req.id, turnaround_reason_.c_str());
+    return;
+  }
+  const auto now = this->now();
+  // A fresh episode, initialised as step_nominal() does, without a stuck detection.
+  ++episode_id_;
+  episode_since_ = now;
+  episode_stop_source_ = StuckDiagnosis::SOURCE_NONE;
+  attempts_ = 1;
+  progress_since_entry_m_ = 0.0;
+  entry_pose_ = odom_->pose.pose;
+  furthest_pose_ = odom_->pose.pose;
+  ground_given_m_ = 0.0;
+  active_preset_ = preset;
+  discard_recovery_state();
+  recovery_completed_ = false;
+  goal_candidates_.clear();
+  goal_index_ = 0;
+  clear_since_ = now;
+  last_valid_plan_ = now;
+  spent_since_ = now;
+  turnaround_goal_ = req.goal;
+  escape_goal_ = req.goal;
+  publish_recovery_route(req.goal);
+  turnaround_ = true;
+  turnaround_state_ = Status::ACTIVE;
+  turnaround_reason_.clear();
+  const double ego_yaw = tf2::getYaw(odom_->pose.pose.orientation);
+  const double goal_yaw = tf2::getYaw(req.goal.orientation);
+  RCLCPP_INFO(
+    get_logger(),
+    "[TURNAROUND %u] episode %u: turning around to (%.2f, %.2f) yaw %.0f deg (robot at (%.2f, "
+    "%.2f) yaw %.0f deg, %.2f m away), preset \"%s\"",
+    req.id, episode_id_, req.goal.position.x, req.goal.position.y, goal_yaw * 180.0 / M_PI,
+    odom_->pose.pose.position.x, odom_->pose.pose.position.y, ego_yaw * 180.0 / M_PI,
+    distance2d(odom_->pose.pose, req.goal), presets_[preset].name.c_str());
+  transition(State::RECOVERY, "turnaround requested by the turn-in-place supervisor");
+}
+
+void StuckRecoverySupervisorNode::finish_turnaround(uint8_t state, const std::string & reason)
+{
+  turnaround_state_ = state;
+  turnaround_reason_ = reason;
+  RCLCPP_INFO(
+    get_logger(), "[TURNAROUND %u] %s: %s", turnaround_id_,
+    state == autoware_turn_in_place_msgs::msg::TurnaroundStatus::DONE ? "DONE" : "FAILED",
+    reason.c_str());
+  cooldown_until_ = this->now() + rclcpp::Duration::from_seconds(param_.turnaround_cooldown_sec);
+  transition(State::COOLDOWN, "turnaround: " + reason);
+}
+
+void StuckRecoverySupervisorNode::step_turnaround()
+{
+  using Status = autoware_turn_in_place_msgs::msg::TurnaroundStatus;
+  const auto now = this->now();
+  if (!is_operational()) {
+    finish_turnaround(Status::FAILED, "left autonomous mode");
+    return;
+  }
+  if (emergency_code_ != 0) {
+    finish_turnaround(Status::FAILED, "emergency code raised");
+    return;
+  }
+  if ((now - episode_since_).seconds() > param_.turnaround_timeout_sec) {
+    finish_turnaround(Status::FAILED, "timed out");
+    return;
+  }
+  if (!is_stopped_) {
+    recovery_still_since_ = now;
+  }
+  // Arrived: standing still at the goal, facing its way.
+  const auto & ego = odom_->pose.pose;
+  const double dist = distance2d(ego, turnaround_goal_);
+  const double yaw_err = std::abs(autoware_utils::normalize_radian(
+    tf2::getYaw(ego.orientation) - tf2::getYaw(turnaround_goal_.orientation)));
+  if (
+    is_stopped_ && dist <= param_.turnaround_goal_position_tolerance_m &&
+    yaw_err <= param_.turnaround_goal_yaw_tolerance_rad) {
+    std::ostringstream why;
+    why << std::fixed << std::setprecision(2) << "at the goal (" << dist << " m, "
+        << yaw_err * 180.0 / M_PI << " deg off)";
+    finish_turnaround(Status::DONE, why.str());
+    return;
+  }
+  if ((now - recovery_still_since_).seconds() > param_.turnaround_standstill_timeout_sec) {
+    std::ostringstream why;
+    why << std::fixed << std::setprecision(2) << "stood still "
+        << param_.turnaround_standstill_timeout_sec << " s without a plan to drive (" << dist
+        << " m and " << yaw_err * 180.0 / M_PI << " deg from the goal"
+        << (aeb_reason_.empty() ? std::string() : "; last: " + aeb_reason_) << ")";
+    finish_turnaround(Status::FAILED, why.str());
+    return;
+  }
+  if (!costmap_is_fresh()) {
+    if ((now - state_since_).seconds() > param_.probe_warmup_sec + 5.0) {
+      finish_turnaround(Status::FAILED, "recovery costmap not available");
+    }
+    return;
+  }
+  if (grid_occupied_fraction_ < param_.min_occupied_fraction) {
+    finish_turnaround(Status::FAILED, "recovery costmap has no road boundary");
+    return;
+  }
+  consider_candidate_plan();
+  update_adopted_segment();
+  RCLCPP_INFO_THROTTLE(
+    get_logger(), *get_clock(), 2000,
+    "[TURNAROUND %u] %s; %.2f m and %.0f deg from the goal%s", turnaround_id_,
+    adopted_plan_ ? "driving the plan" : "waiting for a plan", dist, yaw_err * 180.0 / M_PI,
+    aeb_holding_ ? " (emergency brake holding)" : "");
+}
+
+void StuckRecoverySupervisorNode::publish_turnaround_status()
+{
+  if (!pub_turnaround_status_) {
+    return;
+  }
+  autoware_turn_in_place_msgs::msg::TurnaroundStatus msg;
+  msg.header.stamp = this->now();
+  msg.id = turnaround_id_;
+  msg.state = turnaround_state_;
+  msg.reason = turnaround_reason_;
+  pub_turnaround_status_->publish(msg);
 }
 
 void StuckRecoverySupervisorNode::abort_episode(const std::string & why)
@@ -3614,6 +3879,36 @@ bool StuckRecoverySupervisorNode::full_plan_is_acceptable(
     return true;  // nothing but stop points
   }
 
+  // [K-TURN 2026-12-21] A turnaround is the one manoeuvre that goes against the mission by
+  // design: the robot faces the wrong way.  Only the number of cusps and the length of a leg
+  // (a leg the controller cannot set off on stalls the plan) are judged.
+  if (turnaround_) {
+    const int n_changes = static_cast<int>(legs.size()) - 1;
+    double shortest = std::numeric_limits<double>::max();
+    for (const auto & leg : legs) {
+      shortest = std::min(shortest, leg.length);
+    }
+    std::ostringstream why;
+    why << std::fixed << std::setprecision(2);
+    if (n_changes > param_.turnaround_max_direction_changes) {
+      why << "turnaround plan changes direction " << n_changes << " times (limit "
+          << param_.turnaround_max_direction_changes << ")";
+      aeb_reason_ = why.str();
+      return false;
+    }
+    if (n_changes > 0 && shortest + 0.05 < param_.turnaround_min_leg_length_m) {
+      why << "turnaround plan has a " << shortest << " m leg (turnaround.min_leg_length_m "
+          << param_.turnaround_min_leg_length_m << " m)";
+      aeb_reason_ = why.str();
+      return false;
+    }
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 2000,
+      "[episode %u] turnaround plan: %zu leg(s), %d direction change(s), shortest leg %.2f m",
+      episode_id_, legs.size(), n_changes, shortest);
+    return true;
+  }
+
   const double want = mission_travel_sign();
   const char * mission = want > 0.0 ? "forward" : "reverse";
   const int changes = static_cast<int>(legs.size()) - 1;
@@ -3800,6 +4095,7 @@ void StuckRecoverySupervisorNode::adopt_plan(
   adopted_route_at_ = route_published_at_;
   seg_prev_ = 0;
   seg_target_ = fs_utils::get_next_target_index(plan.points.size(), adopted_reversing_, 0);
+  seg_since_ = this->now();
   spent_since_ = this->now();
   last_valid_plan_ = this->now();
   RCLCPP_INFO(
@@ -4016,7 +4312,13 @@ void StuckRecoverySupervisorNode::update_adopted_segment()
   const auto & plan = *adopted_plan_;
   const auto now = this->now();
   if (seg_target_ + 1 < plan.points.size()) {
-    const double stopped_for = is_stopped_ ? (now - stopped_since_).seconds() : 0.0;
+    // [SEG-START 2026-12-21] Stopped since this segment began, not since the robot last
+    // stopped: a stop carried over from the previous cusp (or from before the plan was adopted)
+    // made a leg shorter than cusp_arrived_distance_m read as "stopped short of its cusp" on its
+    // first tick, before the robot had even set off -- the plan was dropped, the fresh one met the
+    // same fate, and a k-turn (0.6 m legs) stood still 15 s until the turnaround failed.
+    const double stopped_for =
+      is_stopped_ ? (now - std::max(stopped_since_, seg_since_)).seconds() : 0.0;
     const double miss = distance2d(plan.points[seg_target_].pose, odom_->pose.pose);
     if (stopped_for >= param_.cusp_stopped_sec && miss <= param_.cusp_arrived_distance_m) {
       const auto next =
@@ -4052,6 +4354,7 @@ void StuckRecoverySupervisorNode::update_adopted_segment()
           episode_id_, miss, next_start, seg_target_, next);
         seg_prev_ = next_start;
         seg_target_ = next;
+        seg_since_ = now;
       }
     }
   }
@@ -4246,6 +4549,93 @@ double StuckRecoverySupervisorNode::goal_clearance(const geometry_msgs::msg::Pos
     clear = m;
   }
   return clear;
+}
+
+bool StuckRecoverySupervisorNode::pedestrian_is_close(
+  const autoware_planning_msgs::msg::Trajectory & traj)
+{
+  if (!param_.pedestrian_aeb_enable || !odom_) {
+    return false;
+  }
+  if (!objects_ || (this->now() - objects_at_).seconds() > param_.pedestrian_aeb_objects_timeout_sec) {
+    // No object list: the costmap brake still sees people as points; only this layer is blind.
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 5000,
+      "[episode %u] pedestrian AEB: no fresh object list on %s", episode_id_,
+      param_.topic_objects.c_str());
+    return false;
+  }
+
+  // The poses the robot will occupy: where it is, and the relayed plan out to aeb_lookahead_m.
+  std::vector<geometry_msgs::msg::Pose> poses{odom_->pose.pose};
+  if (traj.points.size() >= 2) {
+    const auto nearest = std::min_element(
+      traj.points.begin(), traj.points.end(), [this](const auto & a, const auto & b) {
+        return distance2d(a.pose, odom_->pose.pose) < distance2d(b.pose, odom_->pose.pose);
+      });
+    double arc = 0.0;
+    for (auto it = nearest; it != traj.points.end(); ++it) {
+      if (it != nearest) {
+        arc += distance2d(std::prev(it)->pose, it->pose);
+      }
+      if (arc > preset().aeb_lookahead_m) {
+        break;
+      }
+      poses.push_back(it->pose);
+    }
+  }
+  // Distance from a point to the body rectangle at a pose (0 inside).
+  const auto body_distance = [this](const geometry_msgs::msg::Pose & pose, double x, double y) {
+    const double yaw = tf2::getYaw(pose.orientation);
+    const double dx = x - pose.position.x;
+    const double dy = y - pose.position.y;
+    const double lon = std::cos(yaw) * dx + std::sin(yaw) * dy;
+    const double lat = -std::sin(yaw) * dx + std::cos(yaw) * dy;
+    const double ex = std::max({-base_to_rear_m_ - lon, lon - base_to_front_m_, 0.0});
+    const double ey = std::max(std::abs(lat) - vehicle_width_m_ * 0.5, 0.0);
+    return std::hypot(ex, ey);
+  };
+
+  constexpr double kPredictStep = 0.25;
+  for (const auto & object : objects_->objects) {
+    if (object.classification.empty()) {
+      continue;
+    }
+    const auto best = std::max_element(
+      object.classification.begin(), object.classification.end(),
+      [](const auto & a, const auto & b) { return a.probability < b.probability; });
+    if (
+      std::find(
+        param_.pedestrian_aeb_labels.begin(), param_.pedestrian_aeb_labels.end(),
+        static_cast<int64_t>(best->label)) == param_.pedestrian_aeb_labels.end()) {
+      continue;
+    }
+    const auto & op = object.kinematics.initial_pose_with_covariance.pose;
+    const auto & tw = object.kinematics.initial_twist_with_covariance.twist.linear;
+    const double oyaw = tf2::getYaw(op.orientation);
+    const double vx = std::cos(oyaw) * tw.x - std::sin(oyaw) * tw.y;
+    const double vy = std::sin(oyaw) * tw.x + std::cos(oyaw) * tw.y;
+    const double radius = 0.5 * std::max(object.shape.dimensions.x, object.shape.dimensions.y);
+    for (double t = 0.0; t <= param_.pedestrian_aeb_predict_sec + 1e-6; t += kPredictStep) {
+      const double px = op.position.x + vx * t;
+      const double py = op.position.y + vy * t;
+      for (const auto & pose : poses) {
+        const double gap = body_distance(pose, px, py) - radius;
+        if (gap < param_.pedestrian_aeb_stop_distance_m) {
+          std::ostringstream why;
+          why << std::fixed << std::setprecision(2) << "pedestrian " << gap << " m from the "
+              << (&pose == &poses.front() ? "robot" : "plan") << (t > 0.0 ? " in " : "")
+              << (t > 0.0 ? std::to_string(t).substr(0, 4) + " s" : std::string()) << " at ("
+              << px << ", " << py << "), stop distance " << param_.pedestrian_aeb_stop_distance_m
+              << " m";
+          aeb_reason_ = why.str();
+          aeb_immediate_ = true;
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 bool StuckRecoverySupervisorNode::recovery_path_is_blocked(

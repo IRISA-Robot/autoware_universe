@@ -396,3 +396,189 @@ TEST(Decision, BackUpDisabledWaitsInstead)
   narrow.road_blocks_both = true;
   EXPECT_EQ(d.step(narrow).state, SupervisorState::CHECK_CLEARANCE);
 }
+
+// ---------------------------------------------------------------------------------------------
+// [K-TURN 2026-12-21] turn_mode k_turn: stuck recovery turns the robot around.
+namespace
+{
+using autoware::turn_in_place_supervisor::TurnaroundState;
+using autoware::turn_in_place_supervisor::TurnMode;
+
+DecisionParams k_turn_params()
+{
+  DecisionParams p;
+  p.turn_mode = TurnMode::K_TURN;
+  p.k_turn_ack_timeout_sec = 3.0;
+  p.k_turn_timeout_sec = 120.0;
+  p.k_turn_max_attempts = 2;
+  return p;
+}
+
+// Into K_TURNING with the controller profile in force and the request out (t = 4).
+void into_k_turning(TurnInPlaceDecision & d, double yaw_error_deg)
+{
+  d.step(standing(0.0, yaw_error_deg));
+  d.step(standing(1.0, yaw_error_deg));  // REQUEST_STOP
+  d.step(standing(2.0, yaw_error_deg));  // CHECK_CLEARANCE
+  d.step(standing(3.0, yaw_error_deg));  // K_TURNING, held
+  auto in = standing(4.0, yaw_error_deg);
+  in.k_turn_profile_ready = true;
+  d.step(in);  // request out, released
+}
+
+DecisionInput reported(double now, double yaw_error_deg, TurnaroundState s)
+{
+  auto in = standing(now, yaw_error_deg);
+  in.k_turn_profile_ready = true;
+  in.turnaround_fresh = true;
+  in.turnaround_state = s;
+  return in;
+}
+}  // namespace
+
+TEST(DecisionKTurn, NoSpinSweepNeededAndHeldUntilTheProfileIsInForce)
+{
+  TurnInPlaceDecision d(k_turn_params());
+  d.step(standing(0.0, 180.0));
+  d.step(standing(1.0, 180.0));
+  d.step(standing(2.0, 180.0));
+  auto in = standing(3.0, 180.0);
+  in.ccw_clear = in.cw_clear = false;  // the spin sweep is irrelevant to a k-turn
+  auto out = d.step(in);
+  EXPECT_EQ(out.state, SupervisorState::K_TURNING);
+  EXPECT_TRUE(out.hold_vehicle);
+  EXPECT_TRUE(out.k_turn_profile);
+  EXPECT_FALSE(out.turnaround_active);
+  EXPECT_FALSE(out.command_active);  // the spin executor stays idle
+
+  in = standing(3.5, 180.0);
+  in.k_turn_profile_ready = true;
+  out = d.step(in);
+  EXPECT_EQ(out.state, SupervisorState::K_TURNING);
+  EXPECT_FALSE(out.hold_vehicle);  // released to stuck recovery
+  EXPECT_TRUE(out.turnaround_active);
+  EXPECT_EQ(out.turnaround_id, 1u);
+}
+
+TEST(DecisionKTurn, ProfileNeverInForceIsAnError)
+{
+  TurnInPlaceDecision d(k_turn_params());
+  d.step(standing(0.0, 180.0));
+  d.step(standing(1.0, 180.0));
+  d.step(standing(2.0, 180.0));
+  d.step(standing(3.0, 180.0));
+  const auto out = d.step(standing(6.5, 180.0));
+  EXPECT_EQ(out.state, SupervisorState::ERROR);
+  EXPECT_TRUE(out.hold_vehicle);
+}
+
+TEST(DecisionKTurn, DoneWithinTheKTurnDoneAngleCoolsDown)
+{
+  TurnInPlaceDecision d(k_turn_params());
+  into_k_turning(d, 180.0);
+  auto out = d.step(reported(10.0, 180.0, TurnaroundState::ACTIVE));
+  EXPECT_EQ(out.state, SupervisorState::K_TURNING);
+  out = d.step(reported(20.0, 20.0, TurnaroundState::DONE));  // 20 deg < 30 deg
+  EXPECT_EQ(out.state, SupervisorState::COOLDOWN);
+  EXPECT_TRUE(out.hold_vehicle);
+  EXPECT_FALSE(out.k_turn_profile);  // profile restored on leaving
+}
+
+// Facing the route mid-turnaround: hand over on a forward leg without stopping the robot ...
+TEST(DecisionKTurn, FacingTheRouteOnAForwardLegHandsOverWithoutHolding)
+{
+  TurnInPlaceDecision d(k_turn_params());
+  into_k_turning(d, 180.0);
+  auto in = reported(10.0, 20.0, TurnaroundState::ACTIVE);
+  in.velocity = 0.4;
+  in.speed = 0.4;
+  auto out = d.step(in);
+  EXPECT_EQ(out.state, SupervisorState::COOLDOWN);
+  EXPECT_FALSE(out.hold_vehicle);
+  EXPECT_FALSE(out.turnaround_active);  // the request is withdrawn
+  EXPECT_FALSE(out.k_turn_profile);
+  in.now = 10.2;
+  out = d.step(in);
+  EXPECT_EQ(out.state, SupervisorState::COOLDOWN);
+  EXPECT_FALSE(out.hold_vehicle);
+  in.now = 13.1;  // past cooldown_sec (3 s)
+  out = d.step(in);
+  EXPECT_EQ(out.state, SupervisorState::MONITOR);
+}
+
+// ... or standing still (held for the cooldown, as before) ...
+TEST(DecisionKTurn, FacingTheRouteStoppedHandsOver)
+{
+  TurnInPlaceDecision d(k_turn_params());
+  into_k_turning(d, 180.0);
+  const auto out = d.step(reported(10.0, 20.0, TurnaroundState::ACTIVE));
+  EXPECT_EQ(out.state, SupervisorState::COOLDOWN);
+  EXPECT_TRUE(out.hold_vehicle);
+}
+
+// ... but never while backing up: stop first, then hand over.
+TEST(DecisionKTurn, FacingTheRouteWhileBackingUpStopsThenHandsOver)
+{
+  TurnInPlaceDecision d(k_turn_params());
+  into_k_turning(d, 180.0);
+  auto in = reported(10.0, 10.0, TurnaroundState::ACTIVE);
+  in.velocity = -0.4;
+  in.speed = 0.4;
+  auto out = d.step(in);
+  EXPECT_EQ(out.state, SupervisorState::K_TURNING);
+  EXPECT_TRUE(out.turnaround_active);
+  EXPECT_TRUE(out.hold_vehicle);  // stopped where it is, not driven back to the start pose
+  out = d.step(reported(11.0, 10.0, TurnaroundState::ACTIVE));  // now standing still
+  EXPECT_EQ(out.state, SupervisorState::COOLDOWN);
+  EXPECT_TRUE(out.hold_vehicle);
+}
+
+TEST(DecisionKTurn, FailedHalfTurnedTriesAgainFromThere)
+{
+  TurnInPlaceDecision d(k_turn_params());
+  into_k_turning(d, 180.0);
+  auto out = d.step(reported(10.0, 40.0, TurnaroundState::FAILED));
+  EXPECT_EQ(out.state, SupervisorState::CHECK_CLEARANCE);
+  out = d.step(standing(10.1, 40.0));
+  EXPECT_EQ(out.state, SupervisorState::K_TURNING);
+  EXPECT_EQ(out.turnaround_id, 2u);  // a new request
+}
+
+TEST(DecisionKTurn, FailedStillFacingAwayBacksUp)
+{
+  TurnInPlaceDecision d(k_turn_params());
+  into_k_turning(d, 180.0);
+  auto in = reported(10.0, 170.0, TurnaroundState::FAILED);
+  in.turn_spot_found = true;
+  const auto out = d.step(in);
+  EXPECT_EQ(out.state, SupervisorState::REVERSING_TO_TURN_SPOT);
+  EXPECT_TRUE(out.reverse_to_spot);
+  EXPECT_FALSE(out.turnaround_active);
+}
+
+TEST(DecisionKTurn, NoAnswerFromRecoveryFallsBack)
+{
+  auto p = k_turn_params();
+  p.enable_reverse_to_turn_spot = false;
+  TurnInPlaceDecision d(p);
+  into_k_turning(d, 180.0);
+  auto in = standing(8.5, 180.0);  // > ack timeout + 1 s since K_TURNING, never reported
+  in.k_turn_profile_ready = true;
+  const auto out = d.step(in);
+  EXPECT_EQ(out.state, SupervisorState::ERROR);
+}
+
+TEST(DecisionKTurn, AttemptsAreBounded)
+{
+  TurnInPlaceDecision d(k_turn_params());  // 2 attempts
+  into_k_turning(d, 180.0);
+  d.step(reported(10.0, 40.0, TurnaroundState::FAILED));  // -> CHECK_CLEARANCE
+  auto in = standing(10.1, 40.0);
+  d.step(in);  // attempt 2
+  in = standing(10.2, 40.0);
+  in.k_turn_profile_ready = true;
+  d.step(in);
+  d.step(reported(11.0, 40.0, TurnaroundState::FAILED));  // -> CHECK_CLEARANCE
+  const auto out = d.step(standing(11.1, 40.0));
+  EXPECT_EQ(out.state, SupervisorState::ERROR);
+}
