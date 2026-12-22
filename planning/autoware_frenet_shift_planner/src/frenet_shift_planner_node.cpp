@@ -145,6 +145,7 @@ FrenetShiftPlannerNode::FrenetShiftPlannerNode(const rclcpp::NodeOptions & optio
   p_.side_release_push_m = declare_parameter<double>("side_release_push_m", p_.side_release_push_m);
   p_.side_release_time_s = declare_parameter<double>("side_release_time_s", p_.side_release_time_s);
   p_.replan_deviation_m = declare_parameter<double>("replan_deviation_m", p_.replan_deviation_m);
+  p_.tracking_lag_m = declare_parameter<double>("tracking_lag_m", p_.tracking_lag_m);
   p_.grid_resolution = declare_parameter<double>("grid_resolution", p_.grid_resolution);
   p_.use_pointcloud = declare_parameter<bool>("use_pointcloud", p_.use_pointcloud);
   p_.points_min_z = declare_parameter<double>("points_min_z", p_.points_min_z);
@@ -1234,15 +1235,29 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
   const auto check = [&](Candidate & c, const double margin_new) {
     // The shift in hand holds down to hold_margin_m: object noise does not flip it to blocked
     // and back (sim big_car7: stop-go).  A new shift needs the full margin.
+    // [HOLD-MARGIN 2026-12-22 user] hold_margin_m on its own, no longer floored at
+    // narrow_margin_m: passing a pedestrian, tracking ate the 0.11 m planned clearance down to
+    // 0.05 m, every shift then read blocked under the 0.07 floor for one cycle, and the robot
+    // braked at every pass although obstacle_stop (0.02 m) saw nothing to stop for.
     const double margin = std::abs(c.target - target_d_) < 1e-3
-                            ? std::max(std::min(margin_new, p_.hold_margin_m), p_.narrow_margin_m)
+                            ? std::min(margin_new, p_.hold_margin_m)
                             : margin_new;
     c.free_until = horizon;
     c.fully_free = true;
     c.wall_ok = true;
     const bool trusted = std::abs(c.target) < 1e-6;
     double last_checked = -1.0;
+    // [TRACKING-LAG 2026-12-22] Where the robot really drives: it starts at its own offset d0
+    // (the plan starts on the last plan, up to replan_deviation_m away) and closes on the plan
+    // over ~tracking_lag_m.  Passing a pedestrian (hibikino), the robot ran 0.13 m behind a
+    // 0.9 m shift: the 0.12 m planned clearance was gone and obstacle_stop (0.02 m) stopped it.
+    // The clearance is now required on the plan and on this lagged path both.
+    double d_lag = d0;
     for (size_t k = 0; k < c.poses.size(); ++k) {
+      if (p_.tracking_lag_m > 1e-3 && k > 0) {
+        const double ds = std::max(0.0, c.s[k] - c.s[k - 1]);
+        d_lag += (c.d[k] - d_lag) * (1.0 - std::exp(-ds / p_.tracking_lag_m));
+      }
       if (c.fully_free && c.s[k] >= c.kink_at) {
         c.free_until = c.kink_at;
         c.fully_free = false;
@@ -1256,7 +1271,39 @@ void FrenetShiftPlannerNode::on_path(const Path::ConstSharedPtr msg)
         continue;  // the footprint is ~1.2 m long: every 0.5 m covers the path
       }
       last_checked = c.s[k];
-      if (c.fully_free && footprint_hits(c.poses[k], margin)) {
+      bool hit = c.fully_free && footprint_hits(c.poses[k], margin);
+      if (
+        c.fully_free && !hit && p_.tracking_lag_m > 1e-3 && !locked[k] &&
+        std::abs(d_lag - c.d[k]) > 0.02) {
+        const size_t a = k > 0 ? k - 1 : 0;
+        const size_t b = std::min(k + 1, c.poses.size() - 1);
+        const double ds = c.s[b] - c.s[a];
+        const double dd = ds > 1e-6 ? (c.d[b] - c.d[a]) / ds : 0.0;
+        hit = footprint_hits(shifted(path[idx[k]].pose, d_lag, dd), margin);
+        if (hit) {
+          last_hit += " [lagged d " + std::to_string(d_lag).substr(0, 5) + "]";
+        }
+      }
+      // ... and the robot running ahead of the plan by tracking_lag_m: the controller cuts in
+      // early on a shift back to the centre (sim hibikino: back from -1.0 m with the pedestrian
+      // still alongside, gap -0.01 m one cycle after the shift had been clear at 0.12 m).
+      if (c.fully_free && !hit && p_.tracking_lag_m > 1e-3 && !locked[k]) {
+        size_t j = k;
+        while (j + 1 < c.s.size() && c.s[j] < c.s[k] + p_.tracking_lag_m) {
+          ++j;
+        }
+        const double d_lead = c.d[j];
+        if (std::abs(d_lead - c.d[k]) > 0.02) {
+          const size_t b = std::min(j + 1, c.poses.size() - 1);
+          const double ds = c.s[b] - c.s[j > 0 ? j - 1 : 0];
+          const double dd = ds > 1e-6 ? (c.d[b] - c.d[j > 0 ? j - 1 : 0]) / ds : 0.0;
+          hit = footprint_hits(shifted(path[idx[k]].pose, d_lead, dd), margin);
+          if (hit) {
+            last_hit += " [leading d " + std::to_string(d_lead).substr(0, 5) + "]";
+          }
+        }
+      }
+      if (hit) {
         c.free_until = c.s[k];
         c.fully_free = false;
         std::ostringstream o;
