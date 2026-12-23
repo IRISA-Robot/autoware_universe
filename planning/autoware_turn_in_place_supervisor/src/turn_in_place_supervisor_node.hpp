@@ -85,6 +85,16 @@ private:
     double max_x{0.0};
     double min_y{0.0};
     double max_y{0.0};
+    int64_t id{0};  // lanelet id (crossing polygons: for the log)
+  };
+
+  // [REVERSE-DIRECT 2026-12-23] Backing up to the goal instead of turning.
+  struct ReverseDirectCheck
+  {
+    bool goal_behind{false};      // the goal is on the route ahead of base_link
+    double distance{0.0};         // [m] route length from base_link to the goal
+    bool touches_crossing{false};
+    int64_t crossing_id{0};       // the first crossing lanelet the back-up touches
   };
 
   struct TurnSpot
@@ -105,6 +115,7 @@ private:
   std::vector<Polygon2d> no_turn_area_near(double x, double y, double radius) const;
   std::vector<Polygon2d> to_body_frame(const std::vector<Polygon2d> & polygons) const;
   std::optional<TurnSpot> search_turn_spot();
+  ReverseDirectCheck check_reverse_direct();
   void publish_hold(bool hold);
   void publish_reverse_request(const DecisionOutput & out);
   // [K-TURN 2026-12-21]
@@ -167,6 +178,14 @@ private:
   // [NO-TURN LANELETS 2026-11-09] lanelets tagged no_turn_lanelet_tag=yes: the body may not sweep
   // into them while turning; the robot backs up until it is out of them.
   std::vector<RoadPolygon> no_turn_polygons_;
+  // [REVERSE-DIRECT 2026-12-23] lanelets tagged one of reverse_direct_crossing_tags_ = true/yes
+  std::vector<RoadPolygon> crossing_polygons_;
+  std::vector<std::string> reverse_direct_crossing_tags_;
+  double reverse_direct_crossing_margin_m_{0.3};
+  double base_front_m_{0.0};  // base_link to the front / rear of the body
+  double base_rear_m_{0.0};
+  ReverseDirectCheck reverse_direct_{};
+  double reverse_direct_logged_at_{-1.0e9};
   std::string no_turn_lanelet_tag_{"disable_turn_in_place"};
   std::optional<TurnSpot> turn_spot_;
   double last_spot_search_time_{-1.0e9};

@@ -87,6 +87,9 @@ struct DecisionParams
   /// robot facing the route within this drives off and lane driving takes the rest out, where
   /// insisting on done_angle costs more cusps than the remaining error is worth.
   double k_turn_done_angle{30.0 * 3.14159265358979323846 / 180.0};
+  // [REVERSE-DIRECT 2026-12-23] The goal this close behind along the route (from base_link) and
+  // no road crossing on the way: back up to it instead of turning (both modes).  0 = off.
+  double reverse_direct_max_m{0.0};
 };
 
 // One decision cycle's view of the world.
@@ -106,6 +109,9 @@ struct DecisionInput
   bool road_blocks_both{false};
   bool turn_spot_found{false};  // a spot wide enough to turn lies ahead along the route
   bool at_turn_spot{false};     // reversing: ego reached that spot and stands still
+  bool goal_behind_valid{false};  // the goal lies on the route ahead (behind the robot's nose)
+  double goal_behind_m{0.0};      // [m] route length from base_link to the goal
+  bool reverse_path_touches_crossing{false};  // the back-up to the goal would touch a road crossing
   bool executor_fresh{false};  // an executor status arrived recently
   ExecutorState executor_state{ExecutorState::IDLE};
   // k_turn: the controller profile for the turnaround is in force (or none is configured).
@@ -152,6 +158,7 @@ private:
   double state_since_{0.0};
   std::optional<double> over_trigger_since_;
   bool reverse_to_spot_{false};
+  bool reverse_direct_{false};  // backing up to a near goal instead of turning: no turn spot
   double target_yaw_{0.0};
   int direction_{0};
   // k_turn

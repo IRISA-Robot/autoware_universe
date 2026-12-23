@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace autoware::turn_in_place_supervisor
 {
@@ -106,6 +107,28 @@ bool point_in_polygon(const Point2d & p, const Polygon2d & polygon)
     }
   }
   return in;
+}
+
+double distance_to_polygon(const Point2d & p, const Polygon2d & polygon)
+{
+  if (polygon.size() < 3) {
+    return std::numeric_limits<double>::max();
+  }
+  if (point_in_polygon(p, polygon)) {
+    return 0.0;
+  }
+  double best = std::numeric_limits<double>::max();
+  for (size_t i = 0, j = polygon.size() - 1; i < polygon.size(); j = i++) {
+    const auto & a = polygon.at(j);
+    const auto & b = polygon.at(i);
+    const double vx = b.x - a.x;
+    const double vy = b.y - a.y;
+    const double len2 = vx * vx + vy * vy;
+    const double t =
+      len2 < 1e-12 ? 0.0 : std::clamp(((p.x - a.x) * vx + (p.y - a.y) * vy) / len2, 0.0, 1.0);
+    best = std::min(best, std::hypot(p.x - (a.x + t * vx), p.y - (a.y + t * vy)));
+  }
+  return best;
 }
 
 bool point_in_any(const Point2d & p, const std::vector<Polygon2d> & polygons)

@@ -17,6 +17,7 @@
 #include "autoware/turn_in_place_supervisor/geometry.hpp"
 
 #include <cmath>
+#include <cstdio>
 #include <string>
 
 namespace autoware::turn_in_place_supervisor
@@ -61,6 +62,7 @@ void TurnInPlaceDecision::enter(const SupervisorState next, const double now)
   if (next != SupervisorState::K_TURNING) {
     turnaround_requested_ = false;
   }
+  reverse_direct_ = false;  // set again by the one place that backs up to a near goal
   if (next == SupervisorState::COOLDOWN) {
     cooldown_hold_ = true;
   }
@@ -147,6 +149,23 @@ DecisionOutput TurnInPlaceDecision::step(const DecisionInput & in)
         enter(SupervisorState::COOLDOWN, in.now);
         return output(true, "heading already fine");
       }
+      // [REVERSE-DIRECT 2026-12-23] A goal only a few metres behind is backed up to, not turned
+      // for -- unless the back-up would touch a road crossing: the camera looks ahead only, so
+      // a crossing is always driven nose first.
+      if (
+        params_.reverse_direct_max_m > 0.0 && in.route_valid && in.goal_behind_valid &&
+        in.goal_behind_m < params_.reverse_direct_max_m && !in.reverse_path_touches_crossing) {
+        reverse_to_spot_ = false;
+        enter(SupervisorState::REVERSING_TO_TURN_SPOT, in.now);
+        reverse_direct_ = true;
+        char buf[160];
+        std::snprintf(
+          buf, sizeof(buf),
+          "goal %.1f m behind along the route (< %.1f m), no road crossing on the way: backing "
+          "up to it instead of turning",
+          in.goal_behind_m, params_.reverse_direct_max_m);
+        return output(false, buf);
+      }
       if (params_.turn_mode == TurnMode::K_TURN) {
         if (!in.route_valid) {
           if (elapsed(in.now) > params_.clearance_timeout_sec) {
@@ -206,7 +225,7 @@ DecisionOutput TurnInPlaceDecision::step(const DecisionInput & in)
         return output(true, "reached the turn spot; checking the turning area");
       }
       // A spot appeared ahead (e.g. the road widens) while backing up towards the goal.
-      if (!reverse_to_spot_ && in.turn_spot_found) {
+      if (!reverse_to_spot_ && !reverse_direct_ && in.turn_spot_found) {
         reverse_to_spot_ = true;
         return output(false, "turn spot found while backing up; stopping there");
       }

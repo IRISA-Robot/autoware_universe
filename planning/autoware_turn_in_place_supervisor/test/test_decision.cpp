@@ -582,3 +582,87 @@ TEST(DecisionKTurn, AttemptsAreBounded)
   const auto out = d.step(standing(11.1, 40.0));
   EXPECT_EQ(out.state, SupervisorState::ERROR);
 }
+
+// [REVERSE-DIRECT 2026-12-23]
+using autoware::turn_in_place_supervisor::DecisionOutput;
+namespace
+{
+DecisionInput near_goal(double now, double goal_m, bool crossing)
+{
+  auto in = standing(now, 180.0);
+  in.goal_behind_valid = true;
+  in.goal_behind_m = goal_m;
+  in.reverse_path_touches_crossing = crossing;
+  return in;
+}
+DecisionOutput to_check_clearance(TurnInPlaceDecision & d, double goal_m, bool crossing)
+{
+  d.step(near_goal(0.0, goal_m, crossing));
+  d.step(near_goal(1.0, goal_m, crossing));
+  d.step(near_goal(2.0, goal_m, crossing));  // CHECK_CLEARANCE
+  return d.step(near_goal(3.0, goal_m, crossing));
+}
+}  // namespace
+
+TEST(DecisionReverseDirect, NearGoalWithoutCrossingBacksUpToItInBothModes)
+{
+  for (const auto mode : {TurnMode::SPIN, TurnMode::K_TURN}) {
+    DecisionParams p = mode == TurnMode::K_TURN ? k_turn_params() : DecisionParams{};
+    p.reverse_direct_max_m = 7.0;
+    TurnInPlaceDecision d(p);
+    const auto out = to_check_clearance(d, 5.0, false);
+    EXPECT_EQ(out.state, SupervisorState::REVERSING_TO_TURN_SPOT);
+    EXPECT_TRUE(out.reverse_active);
+    EXPECT_FALSE(out.reverse_to_spot);
+    EXPECT_FALSE(out.hold_vehicle);
+  }
+}
+
+TEST(DecisionReverseDirect, NearGoalTouchingACrossingStillTurns)
+{
+  DecisionParams p = k_turn_params();
+  p.reverse_direct_max_m = 7.0;
+  TurnInPlaceDecision d(p);
+  EXPECT_EQ(to_check_clearance(d, 5.0, true).state, SupervisorState::K_TURNING);
+  DecisionParams q;
+  q.reverse_direct_max_m = 7.0;
+  TurnInPlaceDecision e(q);
+  EXPECT_EQ(to_check_clearance(e, 5.0, true).state, SupervisorState::TURNING);
+}
+
+TEST(DecisionReverseDirect, FarGoalOrOffTurns)
+{
+  DecisionParams p = k_turn_params();
+  p.reverse_direct_max_m = 7.0;
+  TurnInPlaceDecision d(p);
+  EXPECT_EQ(to_check_clearance(d, 7.5, false).state, SupervisorState::K_TURNING);
+  DecisionParams off = k_turn_params();  // reverse_direct_max_m 0
+  TurnInPlaceDecision e(off);
+  EXPECT_EQ(to_check_clearance(e, 2.0, false).state, SupervisorState::K_TURNING);
+  DecisionParams unknown = k_turn_params();
+  unknown.reverse_direct_max_m = 7.0;
+  TurnInPlaceDecision f(unknown);
+  auto in = near_goal(0.0, 2.0, false);
+  in.goal_behind_valid = false;  // goal not on the route ahead: no shortcut
+  f.step(in);
+  in.now = 1.0;
+  f.step(in);
+  in.now = 2.0;
+  f.step(in);
+  in.now = 3.0;
+  EXPECT_EQ(f.step(in).state, SupervisorState::K_TURNING);
+}
+
+TEST(DecisionReverseDirect, ATurnSpotOnTheWayDoesNotStopTheBackUp)
+{
+  DecisionParams p;
+  p.reverse_direct_max_m = 7.0;
+  TurnInPlaceDecision d(p);
+  ASSERT_EQ(to_check_clearance(d, 5.0, false).state, SupervisorState::REVERSING_TO_TURN_SPOT);
+  auto in = near_goal(4.0, 3.0, false);
+  in.speed = 0.5;
+  in.turn_spot_found = true;
+  const auto out = d.step(in);
+  EXPECT_EQ(out.state, SupervisorState::REVERSING_TO_TURN_SPOT);
+  EXPECT_FALSE(out.reverse_to_spot);
+}

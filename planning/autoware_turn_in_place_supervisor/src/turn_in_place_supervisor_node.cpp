@@ -89,6 +89,13 @@ TurnInPlaceSupervisorNode::TurnInPlaceSupervisorNode(const rclcpp::NodeOptions &
   decision_params_.k_turn_max_attempts =
     static_cast<int>(declare_parameter<int64_t>("k_turn.max_attempts", 3));
   k_turn_goal_ahead_m_ = declare_parameter<double>("k_turn.goal_ahead_m", 0.0);
+  decision_params_.reverse_direct_max_m =
+    declare_parameter<double>("reverse_direct.max_distance_m", 0.0);
+  reverse_direct_crossing_tags_ = declare_parameter<std::vector<std::string>>(
+    "reverse_direct.crossing_tags",
+    std::vector<std::string>{"road_crossing", "pre_road_crossing", "common_crossing"});
+  reverse_direct_crossing_margin_m_ =
+    declare_parameter<double>("reverse_direct.crossing_margin_m", 0.3);
   turnaround_status_timeout_sec_ = declare_parameter<double>("k_turn.status_timeout_sec", 1.0);
   k_turn_controller_node_ =
     declare_parameter<std::string>("k_turn.controller_node", k_turn_controller_node_);
@@ -150,6 +157,8 @@ TurnInPlaceSupervisorNode::TurnInPlaceSupervisorNode(const rclcpp::NodeOptions &
   footprint_.rear = -vehicle_info.min_longitudinal_offset_m + rotation_centre_x_;
   footprint_.left = vehicle_info.max_lateral_offset_m;
   footprint_.right = -vehicle_info.min_lateral_offset_m;
+  base_front_m_ = vehicle_info.max_longitudinal_offset_m;
+  base_rear_m_ = -vehicle_info.min_longitudinal_offset_m;
 
   tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
   tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
@@ -243,6 +252,7 @@ void TurnInPlaceSupervisorNode::build_road_polygons()
   // neighbouring and opposite lanes and the shoulders too, not only the route.
   road_polygons_.clear();
   no_turn_polygons_.clear();
+  crossing_polygons_.clear();
   const auto map = route_handler_.getLaneletMapPtr();
   if (!map) {
     return;
@@ -255,7 +265,12 @@ void TurnInPlaceSupervisorNode::build_road_polygons()
     const std::string subtype = llt.attributeOr(lanelet::AttributeName::Subtype, "");
     const bool is_road =
       std::find(road_subtypes_.begin(), road_subtypes_.end(), subtype) != road_subtypes_.end();
-    if (!is_road && !is_no_turn) {
+    bool is_crossing = false;
+    for (const auto & tag : reverse_direct_crossing_tags_) {
+      const std::string v = llt.attributeOr(tag, "no");
+      is_crossing = is_crossing || v == "yes" || v == "true" || v == "1";
+    }
+    if (!is_road && !is_no_turn && !is_crossing) {
       continue;
     }
     RoadPolygon polygon;
@@ -268,7 +283,11 @@ void TurnInPlaceSupervisorNode::build_road_polygons()
       polygon.min_y = std::min(polygon.min_y, p.y());
       polygon.max_y = std::max(polygon.max_y, p.y());
     }
+    polygon.id = llt.id();
     if (polygon.points.size() >= 3) {
+      if (is_crossing) {
+        crossing_polygons_.push_back(polygon);
+      }
       if (is_no_turn) {
         no_turn_polygons_.push_back(polygon);
       }
@@ -278,8 +297,11 @@ void TurnInPlaceSupervisorNode::build_road_polygons()
     }
   }
   RCLCPP_INFO(
-    get_logger(), "[TURN-IN-PLACE] road area: %zu lanelets, no-turn (%s=yes): %zu lanelets",
-    road_polygons_.size(), no_turn_lanelet_tag_.c_str(), no_turn_polygons_.size());
+    get_logger(),
+    "[TURN-IN-PLACE] road area: %zu lanelets, no-turn (%s=yes): %zu lanelets, road crossings: %zu "
+    "lanelets",
+    road_polygons_.size(), no_turn_lanelet_tag_.c_str(), no_turn_polygons_.size(),
+    crossing_polygons_.size());
 }
 
 std::vector<Polygon2d> TurnInPlaceSupervisorNode::road_area_near(
@@ -554,6 +576,126 @@ void TurnInPlaceSupervisorNode::publish_hold(const bool hold)
   holding_ = hold;
 }
 
+TurnInPlaceSupervisorNode::ReverseDirectCheck TurnInPlaceSupervisorNode::check_reverse_direct()
+{
+  // [REVERSE-DIRECT 2026-12-23] How far the goal is along the route from base_link, and whether
+  // backing up to it would bring the body onto a road-crossing lanelet (any of them, on the route
+  // or crossing it).  The body faces against the route, so on the way it covers the centreline
+  // from base_link - front (where its nose is now) to goal + rear (its tail at the goal).
+  ReverseDirectCheck out;
+  if (!odom_ || !route_ || !map_ready_ || !window_ || !window_->valid) {
+    return out;
+  }
+  const auto map = route_handler_.getLaneletMapPtr();
+  if (!map || !map->laneletLayer.exists(window_->ego_lanelet_id)) {
+    return out;
+  }
+  const auto & ego_pose = odom_->pose.pose;
+  const auto ego_lanelet = route_handler_.getLaneletsFromId(window_->ego_lanelet_id);
+  const auto sequence = route_handler_.getLaneletSequence(
+    ego_lanelet, ego_pose, base_front_m_ + 1.0, decision_params_.reverse_direct_max_m + 10.0);
+  // The centreline in route order, with the stretch of it each lanelet covers: ego and goal are
+  // projected only onto their own lanelets.  Projected onto the whole line, a goal near the robot
+  // as the crow flies but far along a route that loops round read as a few metres away.
+  std::vector<Point2d> line;
+  std::vector<std::pair<size_t, size_t>> llt_range;  // [first, last] index into line
+  size_t ego_idx = sequence.size();
+  size_t goal_idx = sequence.size();
+  const int64_t goal_lanelet_id =
+    route_->segments.empty() ? -1 : route_->segments.back().preferred_primitive.id;
+  for (size_t k = 0; k < sequence.size(); ++k) {
+    const auto & llt = sequence.at(k);
+    const size_t first = line.empty() ? 0 : line.size() - 1;
+    for (const auto & p : llt.centerline2d()) {
+      if (line.empty() || std::hypot(p.x() - line.back().x, p.y() - line.back().y) > 1e-3) {
+        line.push_back(Point2d{p.x(), p.y()});
+      }
+    }
+    llt_range.emplace_back(first, line.empty() ? 0 : line.size() - 1);
+    if (ego_idx == sequence.size() && llt.id() == window_->ego_lanelet_id) {
+      ego_idx = k;
+    }
+    // The goal lanelet after ego's (on a route that comes back onto it, the later pass).
+    if (ego_idx != sequence.size() && llt.id() == goal_lanelet_id) {
+      goal_idx = k;
+    }
+  }
+  // No goal lanelet within reach of the sequence: the goal is far along the route.
+  if (line.size() < 2 || ego_idx == sequence.size() || goal_idx == sequence.size()) {
+    return out;
+  }
+  std::vector<double> s(line.size(), 0.0);
+  for (size_t i = 1; i < line.size(); ++i) {
+    s.at(i) = s.at(i - 1) + std::hypot(line.at(i).x - line.at(i - 1).x, line.at(i).y - line.at(i - 1).y);
+  }
+  const auto project = [&](const double x, const double y, double & dist, const size_t k) {
+    double best_d2 = std::numeric_limits<double>::max();
+    double best_s = 0.0;
+    const size_t i0 = llt_range.at(k).first;
+    const size_t i1 = std::max(llt_range.at(k).second, i0 + 1);
+    for (size_t i = i0; i < i1 && i + 1 < line.size(); ++i) {
+      const auto & a = line.at(i);
+      const auto & b = line.at(i + 1);
+      const double vx = b.x - a.x;
+      const double vy = b.y - a.y;
+      const double len2 = vx * vx + vy * vy;
+      const double t =
+        len2 < 1e-9 ? 0.0 : std::clamp(((x - a.x) * vx + (y - a.y) * vy) / len2, 0.0, 1.0);
+      const double d2 = std::pow(x - (a.x + t * vx), 2) + std::pow(y - (a.y + t * vy), 2);
+      if (d2 < best_d2) {
+        best_d2 = d2;
+        best_s = s.at(i) + t * std::sqrt(len2);
+      }
+    }
+    dist = std::sqrt(best_d2);
+    return best_s;
+  };
+  const auto point_at = [&](const double target) {
+    const auto it = std::upper_bound(s.begin(), s.end(), target);
+    const size_t i = std::clamp<size_t>(
+      static_cast<size_t>(std::distance(s.begin(), it)), 1, line.size() - 1);
+    const auto & a = line.at(i - 1);
+    const auto & b = line.at(i);
+    const double seg = s.at(i) - s.at(i - 1);
+    const double t = seg < 1e-9 ? 0.0 : std::clamp((target - s.at(i - 1)) / seg, 0.0, 1.0);
+    return Point2d{a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)};
+  };
+  double ego_off = 0.0;
+  double goal_off = 0.0;
+  const double s_ego = project(ego_pose.position.x, ego_pose.position.y, ego_off, ego_idx);
+  const auto goal = route_handler_.getGoalPose();
+  const double s_goal = project(goal.position.x, goal.position.y, goal_off, goal_idx);
+  // The goal must be on this stretch of the route (not past its end) and ahead of base_link.
+  if (goal_off > 1.5 || s_goal <= s_ego + 0.05) {
+    return out;
+  }
+  out.goal_behind = true;
+  out.distance = s_goal - s_ego;
+  if (out.distance >= decision_params_.reverse_direct_max_m) {
+    return out;  // turning anyway: no need to look for crossings
+  }
+  const double half_width =
+    std::max(footprint_.left, footprint_.right) + reverse_direct_crossing_margin_m_;
+  const double s_from = std::max(0.0, s_ego - base_front_m_);
+  const double s_to = std::min(s.back(), s_goal + base_rear_m_);
+  for (double si = s_from; si <= s_to + 1e-6; si += 0.25) {
+    const auto c = point_at(si);
+    for (const auto & polygon : crossing_polygons_) {
+      if (
+        polygon.max_x < c.x - half_width || polygon.min_x > c.x + half_width ||
+        polygon.max_y < c.y - half_width || polygon.min_y > c.y + half_width) {
+        continue;
+      }
+      if (distance_to_polygon(c, polygon.points) <= half_width) {
+        out.touches_crossing = true;
+        out.crossing_id = polygon.id;
+        return out;
+      }
+    }
+  }
+  return out;
+}
+
 void TurnInPlaceSupervisorNode::publish_reverse_request(const DecisionOutput & out)
 {
   ReverseToTurnSpotRequest request;
@@ -635,6 +777,28 @@ void TurnInPlaceSupervisorNode::on_timer()
     last_spot_search_time_ = -1.0e9;
   }
   in.turn_spot_found = turn_spot_.has_value();
+  // [REVERSE-DIRECT 2026-12-23] Judged while the robot stops and once it stands still.
+  if (
+    decision_params_.reverse_direct_max_m > 0.0 && in.route_valid &&
+    (state == SupervisorState::REQUEST_STOP || state == SupervisorState::CHECK_CLEARANCE)) {
+    reverse_direct_ = check_reverse_direct();
+    if (
+      state == SupervisorState::CHECK_CLEARANCE && reverse_direct_.goal_behind &&
+      reverse_direct_.distance < decision_params_.reverse_direct_max_m &&
+      reverse_direct_.touches_crossing && in.now - reverse_direct_logged_at_ > 5.0) {
+      reverse_direct_logged_at_ = in.now;
+      RCLCPP_INFO(
+        get_logger(),
+        "[TURN-IN-PLACE] goal %.1f m behind along the route, but backing up would touch road "
+        "crossing lanelet %ld: turning so it is driven nose first",
+        reverse_direct_.distance, static_cast<long>(reverse_direct_.crossing_id));
+    }
+  } else {
+    reverse_direct_ = ReverseDirectCheck{};
+  }
+  in.goal_behind_valid = reverse_direct_.goal_behind;
+  in.goal_behind_m = reverse_direct_.distance;
+  in.reverse_path_touches_crossing = reverse_direct_.touches_crossing;
   // On the spot = near it and at rest for spot_settle_sec (a back-up decelerating through the
   // stop threshold for one cycle is not at rest yet).
   if (reversing && in.speed < decision_params_.stop_speed) {

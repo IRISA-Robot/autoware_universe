@@ -63,6 +63,9 @@ using Polygon2d = std::vector<Point2d>;
 /// Even-odd point-in-polygon.
 bool point_in_polygon(const Point2d & p, const Polygon2d & polygon);
 
+/// Distance from p to the polygon's area: 0 inside, else to the nearest edge.
+double distance_to_polygon(const Point2d & p, const Polygon2d & polygon);
+
 /// Inside at least one of the polygons (a union of road lanelets).
 bool point_in_any(const Point2d & p, const std::vector<Polygon2d> & polygons);
 
