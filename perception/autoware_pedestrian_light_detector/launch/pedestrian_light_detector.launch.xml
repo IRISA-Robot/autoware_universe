@@ -42,7 +42,12 @@
     exec="pedestrian_light_detector_node"
     name="pedestrian_light_detector"
     namespace="/perception/road_crossing"
-    output="screen">
+    output="screen"
+    respawn="true"
+    respawn_delay="2.0">
+    <!-- respawn (2026-12-24): if the detector dies, it comes back (disabled) and road_crossing_fsm
+         re-sends enable every ped_light_enable_retry_sec while a light is watched; before, a
+         dead detector meant NONE at every later crossing until the stack was restarted. -->
     <!-- param file FIRST: in Humble, a node-specific param that appears before the file's
          "/**" section makes the file's values win over every later override. -->
     <param from="$(var param_file)"/>

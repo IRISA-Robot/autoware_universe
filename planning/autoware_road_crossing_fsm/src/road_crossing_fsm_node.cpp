@@ -88,6 +88,8 @@ RoadCrossingFsmNode::RoadCrossingFsmNode(const rclcpp::NodeOptions & options)
   param_.aim_cmd_fresh_sec = declare_parameter<double>("aim_cmd_fresh_sec", 0.5);
   // Interval minimum antar pengiriman enable ke rotary_aimer (detik).
   param_.aim_enable_retry_sec = declare_parameter<double>("aim_enable_retry_sec", 0.3);
+  param_.ped_light_enable_retry_sec =
+    declare_parameter<double>("ped_light_enable_retry_sec", 2.0);
 
   // --- Parameter aimer ---
   // Jarak (m) dari pre entry di bawahnya aimer diaktifkan dan membidik lampu.
@@ -619,6 +621,7 @@ void RoadCrossingFsmNode::onTimer()
 
   const rclcpp::Time now = this->now();
   updateBodyMotion(now);
+  keepPedLightDetectorState(now);
 
   // Relocalized (2D Pose Estimate / localization jump): ego is somewhere else entirely, so
   // the episode (and the re-arm suppression) refer to a crossing that may no longer be the
@@ -2115,24 +2118,70 @@ geometry_msgs::msg::Pose RoadCrossingFsmNode::poseAtCenterlineMid(
 
 void RoadCrossingFsmNode::setDetectorEnabled(
   rclcpp::Client<std_srvs::srv::SetBool>::SharedPtr & client,
-  bool enable, const std::string & name)
+  bool enable, const std::string & name, bool quiet)
 {
+  const bool is_ped_light = (client == cli_ped_light_detector_);
+  if (is_ped_light) {
+    ped_light_detector_enabled_ = enable;
+    last_ped_light_send_ = this->now();
+  }
   if (!client->service_is_ready()) {
-    RCLCPP_WARN(get_logger(), "Service %s not ready; skipping enable=%d", name.c_str(), enable);
+    if (is_ped_light) {
+      ped_light_send_failed_ = true;
+    }
+    if (quiet) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000,
+        "Service %s still not ready; retrying enable=%d every %.1f s", name.c_str(), enable,
+        param_.ped_light_enable_retry_sec);
+    } else {
+      RCLCPP_WARN(get_logger(), "Service %s not ready; skipping enable=%d", name.c_str(), enable);
+    }
     return;
   }
   auto req = std::make_shared<std_srvs::srv::SetBool::Request>();
   req->data = enable;
   client->async_send_request(
     req,
-    [this, name, enable](rclcpp::Client<std_srvs::srv::SetBool>::SharedFuture future) {
+    [this, name, enable, quiet, is_ped_light](
+      rclcpp::Client<std_srvs::srv::SetBool>::SharedFuture future) {
       const auto & res = future.get();
+      const bool was_failed = is_ped_light && ped_light_send_failed_;
+      if (is_ped_light && enable == ped_light_detector_enabled_) {
+        ped_light_send_failed_ = !res->success;
+      }
       if (res->success) {
-        RCLCPP_INFO(get_logger(), "%s enable=%d: OK (%s)", name.c_str(), enable, res->message.c_str());
+        if (!quiet || was_failed) {
+          RCLCPP_INFO(
+            get_logger(), "%s enable=%d: OK (%s)%s", name.c_str(), enable, res->message.c_str(),
+            was_failed ? " -- recovered after a skipped/failed call" : "");
+        }
       } else {
         RCLCPP_WARN(get_logger(), "%s enable=%d: FAILED (%s)", name.c_str(), enable, res->message.c_str());
       }
     });
+}
+
+void RoadCrossingFsmNode::keepPedLightDetectorState(const rclcpp::Time & now)
+{
+  if (param_.ped_light_enable_retry_sec <= 0.0) {
+    return;
+  }
+  if ((now - last_ped_light_send_).seconds() < param_.ped_light_enable_retry_sec) {
+    return;
+  }
+  const bool watching = state_ == FsmState::ARMED_LIGHT || state_ == FsmState::WAIT_GREEN ||
+                        state_ == FsmState::CROSSING;
+  if (ped_light_detector_enabled_) {
+    // Keep-alive only while a light is being watched: a restarted detector comes back
+    // disabled, and enable on an enabled detector is a no-op.
+    if (watching) {
+      setDetectorEnabled(cli_ped_light_detector_, true, "ped_light_detector", true);
+    }
+  } else if (ped_light_send_failed_) {
+    // A disable that was skipped / failed: retry until it goes through.
+    setDetectorEnabled(cli_ped_light_detector_, false, "ped_light_detector", true);
+  }
 }
 
 void RoadCrossingFsmNode::reZeroAimerDirectionAware()

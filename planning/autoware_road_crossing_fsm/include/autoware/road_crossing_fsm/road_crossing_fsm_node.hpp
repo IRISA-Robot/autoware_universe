@@ -141,6 +141,10 @@ private:
     double aim_cmd_fresh_sec{0.5};
     // Interval minimum (detik) antar kiriman enable ke rotary_aimer selama spam-loop.
     double aim_enable_retry_sec{0.3};
+    // ped_light_detector keep-alive: while ARMED_LIGHT/WAIT_GREEN/CROSSING the enable is re-sent
+    // every this many seconds (idempotent on the detector side), and a skipped/failed disable is
+    // retried.  0 = off (old behaviour: one shot).
+    double ped_light_enable_retry_sec{2.0};
 
     // Jarak (m) dari pre entry di bawahnya aimer diaktifkan dan membidik lampu.
     double aim_approach_dist_m{10.0};
@@ -552,7 +556,12 @@ private:
   std::optional<lanelet::Id> active_alt_id_;
 
   // Detectors enabled state (track to avoid redundant service calls)
+  // Desired ped_light_detector state: the last value passed to setDetectorEnabled for it.
   bool ped_light_detector_enabled_{false};
+  // Last enable/disable sent (or skipped) to ped_light_detector, and whether that attempt
+  // failed (service not ready / FAILED reply) -- drives keepPedLightDetectorState().
+  rclcpp::Time last_ped_light_send_{0, 0, RCL_ROS_TIME};
+  bool ped_light_send_failed_{false};
 
   // --- Rotary aimer spam-enable state ---
   // Waktu terakhir menerima pesan /control/rotary_angle_cmd (inisialisasi 0/lama).
@@ -694,9 +703,14 @@ private:
   geometry_msgs::msg::Pose poseAtCenterlineMid(const lanelet::ConstLanelet & llt) const;
 
   // Call SetBool service non-blocking (fire-and-forget).
+  // quiet: keep-alive re-send -- log only failures (throttled) and the recovery.
   void setDetectorEnabled(
     rclcpp::Client<std_srvs::srv::SetBool>::SharedPtr & client, bool enable,
-    const std::string & name);
+    const std::string & name, bool quiet = false);
+  // Re-send the desired ped_light_detector state (keep-alive while a light is being watched,
+  // retry of a skipped/failed disable).  2026-12-24: the detector had died, the one-shot
+  // enable at the next crossing was skipped ("not ready") and never retried.
+  void keepPedLightDetectorState(const rclcpp::Time & now);
 
   // AdAPI reroute helpers (non-blocking, called from timer sub-steps).
   // Returns true if the async call was dispatched, false if service not ready (caller retries).

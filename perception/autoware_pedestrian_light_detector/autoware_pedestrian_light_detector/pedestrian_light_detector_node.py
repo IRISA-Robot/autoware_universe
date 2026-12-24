@@ -48,6 +48,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
+from rclpy.exceptions import InvalidHandle
 from nav_msgs.msg import Odometry
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 
@@ -803,6 +804,11 @@ class PedestrianLightDetectorNode(Node):
         # Flag log-once untuk pesan roi_source=map fallback (Fase 1 path)
         self._map_roi_warned = False
 
+        # camera_info of every camera: subscribed for the whole life of the node (light: one small
+        # message per frame), never destroyed on disable -- see _stop_publishing.
+        if self._roi_source == 'map' and self._backend != 'force':
+            self._subscribe_all_camera_info()
+
         # ---------- start jika start_enabled ----------
         if self._start_enabled:
             self._start_publishing()
@@ -978,19 +984,18 @@ class PedestrianLightDetectorNode(Node):
         self._clf_sent_imgs.clear()
         self._clf_final_boxes.clear()
 
-        # Hancurkan semua camera_info subscriptions
-        for cam_name, sub in list(self._cam_info_subs.items()):
-            self.destroy_subscription(sub)
-        self._cam_info_subs.clear()
-        self._liveness.clear()
+        # camera_info subscriptions are NOT destroyed (2026-12-24): they live for the whole node
+        # (created in __init__), so liveness + calibration are already known at the next enable
+        # (before: cameras whose camera_info had not arrived yet were "dead" in the first tick and
+        # the first camera to report won the sticky choice), and a camera_info sub -- in its own
+        # callback group, i.e. another thread -- is never destroyed under a running take
+        # (InvalidHandle crash 2026-12-21 / 12-24, see _SafeExecutor).
         self._dead_cams = frozenset()
         self._none_since = None
         for cam_name, sub in list(self._size_probe_subs.items()):
             self.destroy_subscription(sub)
         self._size_probe_subs.clear()
         self._cam_img_size.clear()
-        if self._cam_states:
-            self.get_logger().info('Camera info subscriptions dihancurkan.')
 
         # Hancurkan debug image subscriptions (debug_all_cameras path)
         if self._debug_image_subs:
@@ -2741,12 +2746,38 @@ class PedestrianLightDetectorNode(Node):
         return None
 
 
+class _SafeExecutor(MultiThreadedExecutor):
+    """MultiThreadedExecutor that survives an entity destroyed while its callback is queued.
+
+    rclpy Humble: a ready subscription gets a handler task; if every worker is busy the task
+    waits in the pool.  When a service callback (enable=false) destroys that subscription
+    before the task runs, the task's take raises InvalidHandle -- AFTER it acquired the
+    callback group and BEFORE the code that releases it -- and spin() re-raises it: the node
+    died (2026-12-21, 2026-12-24 14:43:54, right after a crossing; the next crossing then had
+    no detector).  Catching it around spin() is not enough (the default group would stay
+    taken).  Here a destroyed entity is simply "no message / timer not due": the handler then
+    releases the group normally and the callback is skipped.
+    """
+
+    def _take_subscription(self, sub):
+        try:
+            return super()._take_subscription(sub)
+        except InvalidHandle:
+            return None
+
+    def _take_timer(self, tmr):
+        try:
+            return super()._take_timer(tmr)
+        except InvalidHandle:
+            return False
+
+
 def main(args=None):
     rclpy.init(args=args)
     node = PedestrianLightDetectorNode()
     # 2 thread: camera_info (callback group sendiri) jalan walau callback gambar/timer sibuk.
     # Callback lain tetap di default group (mutually exclusive) = urutan sama seperti dulu.
-    executor = MultiThreadedExecutor(num_threads=2)
+    executor = _SafeExecutor(num_threads=2)
     executor.add_node(node)
     try:
         executor.spin()
