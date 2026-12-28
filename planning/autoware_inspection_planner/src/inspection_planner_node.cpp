@@ -153,13 +153,17 @@ public:
       [this](const autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr m) { objects_ = m; });
     dir_ = declare_parameter<std::string>("data_dir", "");
     declare_parameter<std::string>("save_maps_to", "");
-    if (declare_parameter<bool>("maps_from_data_dir", false)) {
+    const auto once = rclcpp::QoS{1}.transient_local();
+    const bool from_dir = declare_parameter<bool>("maps_from_data_dir", false);
+    sub_vector_map_ = create_subscription<autoware_map_msgs::msg::LaneletMapBin>(
+      "~/input/vector_map", once,
+      [this, from_dir](const autoware_map_msgs::msg::LaneletMapBin::ConstSharedPtr m) {
+        on_vector_map(*m);
+        if (!from_dir) make_maps();
+      });
+    if (from_dir) {
       load_maps();
     } else {
-      const auto once = rclcpp::QoS{1}.transient_local();
-      sub_vector_map_ = create_subscription<autoware_map_msgs::msg::LaneletMapBin>(
-        "~/input/vector_map", once,
-        [this](const autoware_map_msgs::msg::LaneletMapBin::ConstSharedPtr m) { on_vector_map(*m); });
       sub_cloud_map_ = create_subscription<sensor_msgs::msg::PointCloud2>(
         "~/input/pointcloud_map", once,
         [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr m) { on_cloud_map(*m); });
@@ -183,6 +187,7 @@ public:
         if (!std::isfinite(p.position.x + p.position.y + yaw_of(p.orientation))) return;
         robot_ = Pose{p.position.x, p.position.y, yaw_of(p.orientation)};
         robot_z_ = p.position.z;
+        ground_z_ = ground_z();
         robot_v_ = m->twist.twist.linear.x;
         ego_pose_ = p;
         t_robot_ = now_s();
@@ -235,7 +240,25 @@ private:
       q.direction = std::string(l.attributeOr("inspection_direction", "yes")) != "no";
       if (q.left.size() > 1 && q.right.size() > 1) all_lanes_.push_back(std::move(q));
     }
-    make_maps();
+  }
+
+  /// Height of the lanelets around the robot. Its own z would come back to it in the simulator, which
+  /// takes the height of the robot from the trajectory: with the error of the pose it drifts away.
+  double ground_z() const
+  {
+    double sum = 0.0;
+    double weight = 0.0;
+    for (const auto & l : all_lanes_) {
+      for (const auto * line : {&l.left, &l.right}) {
+        for (const auto & p : *line) {
+          const double d2 = std::pow(p[0] - robot_->x, 2) + std::pow(p[1] - robot_->y, 2);
+          if (d2 > 9.0) continue;
+          sum += p[2] / (d2 + 0.1);
+          weight += 1.0 / (d2 + 0.1);
+        }
+      }
+    }
+    return weight > 0.0 ? sum / weight : robot_z_;
   }
 
   void on_cloud_map(const sensor_msgs::msg::PointCloud2 & m)
@@ -782,7 +805,7 @@ private:
     nav_msgs::msg::Path r;
     r.header = f.header;
     for (const auto & l : plan_->legs) {
-      for (const auto & q : l.points) r.poses.push_back(pose(q.x, q.y, robot_z_, q.yaw));
+      for (const auto & q : l.points) r.poses.push_back(pose(q.x, q.y, ground_z_, q.yaw));
     }
     pub_path_->publish(r);
   }
@@ -1070,7 +1093,7 @@ private:
     TrajectoryPoint p;
     p.pose.position.x = x;
     p.pose.position.y = y;
-    p.pose.position.z = robot_z_;
+    p.pose.position.z = ground_z_;
     p.pose.orientation.z = std::sin(yaw / 2);
     p.pose.orientation.w = std::cos(yaw / 2);
     p.longitudinal_velocity_mps = static_cast<float>(v);
@@ -1156,7 +1179,7 @@ private:
   std::optional<Pose> robot_;
   std::optional<cable::Drone> drone_;
   geometry_msgs::msg::Pose ego_pose_;
-  double robot_z_{0.0}, robot_v_{0.0}, t_robot_{0.0}, t_drone_{0.0}, t_command_{0.0}, t_plan_{0.0}, t_rest_{0.0}, t_target_{0.0}, t_marker_{0.0}, t_beside_{0.0};
+  double robot_z_{0.0}, ground_z_{0.0}, robot_v_{0.0}, t_robot_{0.0}, t_drone_{0.0}, t_command_{0.0}, t_plan_{0.0}, t_rest_{0.0}, t_target_{0.0}, t_marker_{0.0}, t_beside_{0.0};
   bool again_{false};
   bool again_failed_{false};
   cable::Drone drone_rest_{};  // where it was when it last moved
