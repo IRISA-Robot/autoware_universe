@@ -1,0 +1,24 @@
+/**:
+  ros__parameters:
+    data_dir: ""             # lantai.bin (floor inside the polygon), ruang.bin (space), TARGET.txt (flights)
+    v_max: 0.5               # [m/s]
+    v_min: 0.15              # [m/s] below this the robot does not start to move
+    accel: 0.3               # [m/s2] for the speed toward the place of the moment
+    kp: 0.8                  # [1/s] speed per metre behind
+    run_out: 0.4             # [m] of trajectory beyond the place of the moment: the wheels do not start for a stop nearer than 0.2
+    drone_timeout: 0.5       # [s]
+    odom_timeout: 0.5        # [s]
+    drone_off_flight: 0.8    # [m] farther beside its flight than this: stand still
+    robot_off_path: 0.5      # [m]
+    hover_behind: 1.2        # [m] robot this far behind its place: the drone has to wait ...
+    resume_behind: 0.4       # [m] ... until it is this near
+    cable_min: 0.10          # [m] room beside the straight line as measured now; less: both stand still
+    # what the map does not know (lidar points and objects)
+    use_obstacles: true
+    cloud_timeout: 1.0       # [s] without lidar the robot stands still
+    obstacle_body: 0.25      # [m] room the body keeps; nearer on the way ahead: stop before it
+    obstacle_cable: 0.25     # [m] the same for the cable, seen from above
+    obstacle_stop: 0.4       # [m] stop this much before the place where it would get too near
+    obstacle_look: 3.0       # [m] of way looked at
+    obstacle_wait: 4.0       # [s] then a way around is planned, and again after every `obstacle_again`
+    obstacle_again: 6.0      # [s]

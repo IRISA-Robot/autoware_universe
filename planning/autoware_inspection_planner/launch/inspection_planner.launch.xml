@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<!-- Idle until a target arrives on /inspection/target -->
+<launch>
+  <arg name="inspection_planner_param_path" default="$(find-pkg-share autoware_inspection_planner)/config/inspection_planner.param.yaml"/>
+  <arg name="data_dir" description="the flights of the drone, TARGET.txt"/>
+  <arg name="maps_from_data_dir" default="false" description="true: area from files in data_dir (e.g. the polygon) instead of the lanelet map"/>
+  <arg name="save_maps_to" default="" description="write the maps here for the offline tools"/>
+  <node pkg="autoware_inspection_planner" exec="inspection_planner_node" name="inspection_planner" output="both" respawn="true" respawn_delay="0.5">
+    <param from="$(var inspection_planner_param_path)"/>
+    <param name="data_dir" value="$(var data_dir)"/>
+    <param name="maps_from_data_dir" value="$(var maps_from_data_dir)"/>
+    <param name="save_maps_to" type="str" value="$(var save_maps_to)"/>
+    <remap from="~/input/vector_map" to="/map/vector_map"/>
+    <remap from="~/input/pointcloud_map" to="/map/pointcloud_map"/>
+    <remap from="~/input/target" to="/inspection/target"/>
+    <remap from="~/input/odometry" to="/localization/kinematic_state"/>
+    <remap from="~/input/drone_pose" to="/follow/drone_pose"/>
+    <remap from="~/input/drone_status" to="/follow/drone_status"/>
+    <remap from="~/input/operation_mode" to="/system/operation_mode/state"/>
+    <remap from="~/input/pointcloud" to="/perception/obstacle_segmentation/pointcloud"/>
+    <remap from="~/input/objects" to="/perception/object_recognition/objects"/>
+    <remap from="~/service/drone_command" to="/follow/drone_command"/>
+    <remap from="~/output/trajectory" to="/planning/inspection/trajectory"/>
+    <remap from="~/output/active" to="/planning/inspection/active"/>
+    <remap from="~/output/flight" to="/inspection/flight"/>
+    <remap from="~/output/path" to="/inspection/path"/>
+    <remap from="~/output/status" to="/inspection/planner_status"/>
+  </node>
+</launch>

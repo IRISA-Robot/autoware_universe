@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>autoware_inspection_planner</name>
+  <version>0.1.0</version>
+  <description>Drives the robot along with a tethered inspection drone inside one polygon; the cable never touches anything.</description>
+  <maintainer email="azzamwildan5@gmail.com">azzamwildan462</maintainer>
+  <license>Apache License 2.0</license>
+
+  <buildtool_depend>ament_cmake_auto</buildtool_depend>
+  <buildtool_depend>autoware_cmake</buildtool_depend>
+
+  <depend>autoware_adapi_v1_msgs</depend>
+  <depend>autoware_follow_manager_msgs</depend>
+  <depend>autoware_internal_planning_msgs</depend>
+  <depend>autoware_planning_factor_interface</depend>
+  <depend>autoware_lanelet2_extension</depend>
+  <depend>autoware_map_msgs</depend>
+  <depend>autoware_perception_msgs</depend>
+  <depend>autoware_planning_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>tf2</depend>
+  <depend>tf2_geometry_msgs</depend>
+  <depend>tf2_ros</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
