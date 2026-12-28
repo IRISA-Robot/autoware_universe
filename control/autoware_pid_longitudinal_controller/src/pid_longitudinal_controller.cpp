@@ -220,6 +220,21 @@ PidLongitudinalController::PidLongitudinalController(
     "~/output/longitudinal_diagnostic", rclcpp::QoS{1});
   m_pub_virtual_wall_marker = node.create_publisher<MarkerArray>("~/virtual_wall", 1);
 
+  // [INSPECTION] A second set while the inspection planner drives: it follows a drone in short
+  // steps and stops the robot by the speed of the trajectory, as in the recovery (k-turn) tuning.
+  m_inspection_enable_smooth_stop =
+    node.declare_parameter<bool>("inspection.enable_smooth_stop", m_enable_smooth_stop);
+  m_inspection_drive_state_stop_dist = node.declare_parameter<double>(
+    "inspection.drive_state_stop_dist", m_state_transition_params.drive_state_stop_dist);
+  m_sub_inspection_active = node.create_subscription<std_msgs::msg::Bool>(
+    "/planning/inspection/active", rclcpp::QoS{1}.transient_local(),
+    [this](const std_msgs::msg::Bool::ConstSharedPtr msg) {
+      if (m_inspection_active != msg->data) {
+        RCLCPP_INFO(logger_, "[INSPECTION] %s parameters", msg->data ? "inspection" : "normal");
+      }
+      m_inspection_active = msg->data;
+    });
+
   // set parameter callback
   m_set_param_res = node.add_on_set_parameters_callback(
     std::bind(&PidLongitudinalController::paramCallback, this, _1));
@@ -616,7 +631,10 @@ void PidLongitudinalController::updateControlState(const ControlData & control_d
   const double stop_dist = control_data.stop_dist;
 
   // flags for state transition
-  const auto & p = m_state_transition_params;
+  auto p = m_state_transition_params;
+  const bool enable_smooth_stop =
+    m_inspection_active ? m_inspection_enable_smooth_stop : m_enable_smooth_stop;
+  if (m_inspection_active) p.drive_state_stop_dist = m_inspection_drive_state_stop_dist;
 
   const bool departure_condition_from_stopping =
     stop_dist > p.drive_state_stop_dist + p.drive_state_offset_stop_dist;
@@ -695,7 +713,7 @@ void PidLongitudinalController::updateControlState(const ControlData & control_d
       return changeControlState(ControlState::STOPPED);
     }
 
-    if (m_enable_smooth_stop) {
+    if (enable_smooth_stop) {
       if (stopping_condition) {
         // predictions after input time delay
         const double pred_vel_in_target = control_data.state_after_delay.vel;

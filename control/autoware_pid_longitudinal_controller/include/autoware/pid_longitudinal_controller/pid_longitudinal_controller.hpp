@@ -38,6 +38,7 @@
 #include "autoware_planning_msgs/msg/trajectory.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "nav_msgs/msg/odometry.hpp"
+#include "std_msgs/msg/bool.hpp"
 #include "tf2_msgs/msg/tf_message.hpp"
 #include "visualization_msgs/msg/marker.hpp"
 
@@ -162,6 +163,12 @@ private:
     double emergency_state_overshoot_stop_dist;
   };
   StateTransitionParams m_state_transition_params;
+
+  // [INSPECTION] used instead while the inspection planner drives
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr m_sub_inspection_active;
+  bool m_inspection_active{false};
+  bool m_inspection_enable_smooth_stop;
+  double m_inspection_drive_state_stop_dist;
 
   // drive
   PIDController m_pid_vel;

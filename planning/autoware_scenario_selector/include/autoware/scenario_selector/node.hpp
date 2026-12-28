@@ -113,6 +113,13 @@ private:
   // [STUCK-RECOVERY]
   rclcpp::Subscription<autoware_planning_msgs::msg::Trajectory>::SharedPtr sub_recovery_trajectory_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_force_recovery_;
+  // [INSPECTION]
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_inspection_active_;
+  rclcpp::Subscription<autoware_planning_msgs::msg::Trajectory>::SharedPtr
+    sub_inspection_trajectory_;
+  bool inspection_active_{false};
+  rclcpp::Time last_inspection_stamp_{0, 0, RCL_ROS_TIME};
+  void stopWithoutInspection();
   rclcpp::Publisher<autoware_planning_msgs::msg::Trajectory>::SharedPtr pub_trajectory_;
   rclcpp::Publisher<autoware_internal_planning_msgs::msg::Scenario>::SharedPtr pub_scenario_;
   rclcpp::Publisher<autoware_internal_debug_msgs::msg::Float64Stamped>::SharedPtr

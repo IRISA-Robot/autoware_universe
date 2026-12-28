@@ -10,6 +10,9 @@
   <arg name="input_recovery_trajectory" default="/planning/recovery/trajectory"/>
   <arg name="input_force_recovery" default="/planning/recovery/force_recovery"/>
   <arg name="enable_recovery_scenario" default="false"/>
+  <!-- [INSPECTION] -->
+  <arg name="input_inspection_trajectory" default="/planning/inspection/trajectory"/>
+  <arg name="input_inspection_active" default="/planning/inspection/active"/>
 
   <arg name="output_scenario"/>
   <arg name="output_trajectory"/>
@@ -27,6 +30,9 @@
     <!-- [STUCK-RECOVERY] -->
     <remap from="input/recovery/trajectory" to="$(var input_recovery_trajectory)"/>
     <remap from="input/force_recovery" to="$(var input_force_recovery)"/>
+    <!-- [INSPECTION] -->
+    <remap from="input/inspection/trajectory" to="$(var input_inspection_trajectory)"/>
+    <remap from="input/inspection/active" to="$(var input_inspection_active)"/>
 
     <remap from="output/scenario" to="$(var output_scenario)"/>
     <remap from="output/trajectory" to="$(var output_trajectory)"/>

@@ -183,6 +183,9 @@ std::string ScenarioSelectorNode::selectScenarioByPosition()
 // [STUCK-RECOVERY] -----------------------------------------------------------
 bool ScenarioSelectorNode::isForceRecoveryActive() const
 {
+  if (inspection_active_) {  // [INSPECTION]
+    return true;
+  }
   if (!enable_recovery_scenario_ || !force_recovery_requested_) {
     return false;
   }
@@ -197,7 +200,7 @@ void ScenarioSelectorNode::updateCurrentScenario()
 
   // [STUCK-RECOVERY] The supervisor's request wins over the position-based logic:
   // recovery happens exactly where the map says nothing special is going on.
-  if (enable_recovery_scenario_) {
+  if (enable_recovery_scenario_ || inspection_active_ || isCurrentRecovery()) {
     const auto recovery_active = isForceRecoveryActive();
     if (recovery_active && isAutonomous()) {
       if (!isCurrentRecovery()) {
@@ -426,6 +429,7 @@ void ScenarioSelectorNode::onTimer()
   }
 
   updateCurrentScenario();
+  stopWithoutInspection();
   autoware_internal_planning_msgs::msg::Scenario scenario;
   scenario.current_scenario = current_scenario_;
 
@@ -470,6 +474,9 @@ void ScenarioSelectorNode::onParkingTrajectory(
 void ScenarioSelectorNode::onRecoveryTrajectory(
   const autoware_planning_msgs::msg::Trajectory::ConstSharedPtr msg)
 {
+  if (inspection_active_) {  // [INSPECTION]
+    return;
+  }
   recovery_trajectory_ = msg;
 
   if (current_scenario_ != autoware_internal_planning_msgs::msg::Scenario::RECOVERY) {
@@ -477,6 +484,22 @@ void ScenarioSelectorNode::onRecoveryTrajectory(
   }
 
   publishTrajectory(msg);
+}
+
+// [INSPECTION] No new trajectory for a while: the last one again, with speed zero.
+void ScenarioSelectorNode::stopWithoutInspection()
+{
+  if (
+    !inspection_active_ || !isCurrentRecovery() || !recovery_trajectory_ ||
+    (this->now() - last_inspection_stamp_).seconds() < 0.5) {
+    return;
+  }
+  auto stop = std::make_shared<autoware_planning_msgs::msg::Trajectory>(*recovery_trajectory_);
+  stop->header.stamp = this->now();
+  for (auto & point : stop->points) point.longitudinal_velocity_mps = 0.0f;
+  RCLCPP_ERROR_THROTTLE(
+    this->get_logger(), *this->get_clock(), 2000, "[INSPECTION] planner is silent, robot stopped");
+  publishTrajectory(stop);
 }
 
 void ScenarioSelectorNode::publishTrajectory(
@@ -528,6 +551,21 @@ ScenarioSelectorNode::ScenarioSelectorNode(const rclcpp::NodeOptions & node_opti
   sub_recovery_trajectory_ = this->create_subscription<autoware_planning_msgs::msg::Trajectory>(
     "input/recovery/trajectory", rclcpp::QoS{1},
     std::bind(&ScenarioSelectorNode::onRecoveryTrajectory, this, std::placeholders::_1));
+
+  // [INSPECTION] The inspection planner drives through the same scenario. Its flag is latched on
+  // purpose: when that node dies the robot must stop (stopWithoutInspection) and not go on with
+  // whatever lane driving wants.
+  sub_inspection_active_ = this->create_subscription<std_msgs::msg::Bool>(
+    "input/inspection/active", rclcpp::QoS{1}.transient_local(),
+    [this](const std_msgs::msg::Bool::ConstSharedPtr msg) { inspection_active_ = msg->data; });
+  sub_inspection_trajectory_ = this->create_subscription<autoware_planning_msgs::msg::Trajectory>(
+    "input/inspection/trajectory", rclcpp::QoS{1},
+    [this](const autoware_planning_msgs::msg::Trajectory::ConstSharedPtr msg) {
+      if (!inspection_active_) return;
+      recovery_trajectory_ = msg;
+      last_inspection_stamp_ = this->now();
+      if (isCurrentRecovery()) publishTrajectory(msg);
+    });
 
   sub_force_recovery_ = this->create_subscription<std_msgs::msg::Bool>(
     "input/force_recovery", rclcpp::QoS{1},
