@@ -1,0 +1,21 @@
+# One command to the drone over UDP. Codes: COMMAND_GAMA in udp_link/include/messages.hpp.
+uint16 START=1
+uint16 INTERRUPT=2     # needs path
+uint16 GO_TO_POINT=3
+uint16 RESUME=4        # also after HOVER
+uint16 HOVER=5         # stay where it is
+uint16 LAND=6          # end the inspection: return to gama and land
+uint16 LAND_HERE=7     # emergency: stop and land right where the drone is, whatever is below it
+
+uint16 code
+float32 x    # map frame [m], GO_TO_POINT only
+float32 y
+float32 z
+uint16 path  # which interruption path: 1, 2, 3, ... INTERRUPT only, else 0
+---
+uint8 ACCEPTED=0    # the drone agreed; progress is shown by DroneStatus.state
+uint8 REJECTED=1    # see reason
+uint8 NO_ANSWER=2   # not a failure: the drone may have received it. Look at DroneStatus.state before repeating
+uint8 result
+uint16 reason       # a key of REASON_DRONE when rejected
+string message

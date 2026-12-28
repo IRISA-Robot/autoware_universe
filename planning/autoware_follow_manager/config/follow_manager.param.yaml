@@ -1,0 +1,32 @@
+/**:
+  ros__parameters:
+    base_frame: base_link
+    aligned_frame: drone_pad_link   # this link is kept under the drone; static, in front of or behind base_link
+
+    start_gap: 0.7         # [m] a new route (first start, or turning back) needs the drone this far away ...
+    start_time: 1.0        # [s] ... for this long without a break: position noise must not turn the robot around.
+                           #     Only 0.3 s when it is more than 2 * start_gap away
+    restart_gap: 0.35      # [m] standing under it: drive on in the same direction beyond this
+    stop_gap: 0.12         # [m] stand when a hovering drone is this close
+    trail: 0.15            # [m] stay this far behind a moving drone
+    kp: 0.7
+    v_max: 1.0             # [m/s] around a pillar the robot is on the outer circle: 2 to 3 times as fast as the drone
+    v_min: 0.12            # [m/s]
+    accel: 0.6             # [m/s^2] rise of the velocity limit
+
+    goal_margin: 1.3       # [m] goal to lanelet end; more than the front overhang (0.9 from base_link),
+                           #     or frenet_shift sees every shift leave the lane and never avoids
+    end_margin: 3.5        # [m] base_link is never sent closer than this to a lanelet end
+    arrival_distance: 2.0  # [m] arrival_check_longitudinal_*_distance of the mission planner. Standing this close to
+                           #     the goal is "arrived", which drops AUTO: end_margin >= goal_margin + this + 0.1
+
+    drone_filter: 0.5      # [s] time constant that smooths the reported drone position
+    drone_timeout: 1.0     # [s]
+    odom_timeout: 0.5      # [s]
+    watchdog_timeout: 1.0  # [s]
+    drone_max_speed: 3.0   # [m/s] faster changes of position are treated as jumps
+    drone_max_lateral: 6.0 # [m]
+    ego_max_outside: 1.0   # [m] base_link further than this outside the lanelet bounds: the robot is held
+    ego_max_yaw: 1.5       # [rad]
+    route_timeout: 3.0     # [s]
+    retry_interval: 1.0    # [s]

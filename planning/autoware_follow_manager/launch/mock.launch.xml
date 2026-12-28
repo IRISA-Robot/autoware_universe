@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<!-- Simulation only: mocked drone and mocked state machine. -->
+<launch>
+  <arg name="mock_param_path" default="$(find-pkg-share autoware_follow_manager)/config/mock.param.yaml"/>
+  <arg name="mock_drone_port" default="0" description="0: from drone2gama.yaml"/>
+  <arg name="launch_mock_mission" default="true" description="false: another state machine (gama_inspection) runs the mission"/>
+  <arg name="mock_gama_port" default="0" description="0: from drone2gama.yaml"/>
+  <!-- Heard over UDP only, like the real drone. -->
+  <node pkg="gama_drone_link" exec="mock_drone_node" name="mock_drone" output="both">
+    <param from="$(var mock_param_path)"/>
+    <param name="link_config" value="$(find-pkg-share gama_drone_link)/config/drone2gama.yaml"/>
+    <param name="drone_port" value="$(var mock_drone_port)"/>
+    <param name="gama_port" value="$(var mock_gama_port)"/>
+    <remap from="~/input/hover" to="/follow/mock/hover"/>
+    <remap from="~/output/true_pose" to="/follow/mock/true_pose"/>
+    <remap from="~/input/flight" to="/inspection/flight"/>
+  </node>
+  <node pkg="autoware_follow_manager" exec="mock_mission_node" name="mock_mission" output="both" if="$(var launch_mock_mission)">
+    <param from="$(var mock_param_path)"/>
+    <remap from="~/input/route_state" to="/planning/route_state"/>
+    <remap from="~/input/operation_mode" to="/system/operation_mode/state"/>
+    <remap from="~/service/change_to_autonomous" to="/api/operation_mode/change_to_autonomous"/>
+    <remap from="~/input/drone_status" to="/follow/drone_status"/>
+    <remap from="~/service/drone_command" to="/follow/drone_command"/>
+    <remap from="~/input/odometry" to="/localization/kinematic_state"/>
+    <remap from="~/output/enable" to="/follow/enable"/>
+    <remap from="~/output/state" to="/follow/mock/mission_state"/>
+    <remap from="~/service/clear_route" to="/planning/clear_route"/>
+    <remap from="~/service/set_waypoint_route" to="/planning/set_waypoint_route"/>
+  </node>
+</launch>

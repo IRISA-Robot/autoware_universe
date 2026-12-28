@@ -1,0 +1,14 @@
+# point 0 = (0, 0), point 1 = (5.657, 5.657), 8 m apart, in the map of the inspection simulation
+mock_drone:
+  ros__parameters:
+    aligned_frame: drone_pad_link
+    p0: [0.0, 0.0]
+    p1: [5.657, 5.657]
+    speed: 0.3
+    wobble: 0.0
+    noise: 0.03   # [m] error of the reported position, new for every message
+    drift: 0.08   # [m] error that wanders slowly
+mock_mission:
+  ros__parameters:
+    start: [0.212, 0.212, 0.7854]   # base_link; drone_pad_link, 0.3 m behind it, is then on point 0
+    end: [16.263, 16.263, 0.7854]

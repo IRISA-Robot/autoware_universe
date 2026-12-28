@@ -1,0 +1,47 @@
+<?xml version="1.0"?>
+<launch>
+  <arg name="follow_manager_param_path" default="$(find-pkg-share autoware_follow_manager)/config/follow_manager.param.yaml"/>
+  <arg name="input_drone_pose" default="/follow/drone_pose"/>
+  <arg name="input_enable" default="/follow/enable"/>
+  <arg name="publish_drone_tf" default="true" description="false when the URDF has drone_pad_link and drone_roller_link"/>
+
+  <!-- x forward, y left [m]. The follow manager uses x and y of drone_pad_link only. -->
+  <group if="$(var publish_drone_tf)">
+    <node pkg="tf2_ros" exec="static_transform_publisher" name="drone_pad_tf" respawn="true" respawn_delay="0.2" args="--x -0.3 --y 0.0 --z 1.5 --frame-id base_link --child-frame-id drone_pad_link"/>
+    <node pkg="tf2_ros" exec="static_transform_publisher" name="drone_roller_tf" respawn="true" respawn_delay="0.2" args="--x 0.0 --y 0.05 --z 0.0 --frame-id drone_pad_link --child-frame-id drone_roller_link"/>
+  </group>
+
+  <node pkg="autoware_follow_manager" exec="follow_manager_node" name="follow_manager" output="both" respawn="true" respawn_delay="0.2">
+    <param from="$(var follow_manager_param_path)"/>
+    <remap from="~/input/vector_map" to="/map/vector_map"/>
+    <remap from="~/input/odometry" to="/localization/kinematic_state"/>
+    <remap from="~/input/route" to="/planning/mission_planning/route"/>
+    <remap from="~/input/route_state" to="/planning/route_state"/>
+    <remap from="~/input/operation_mode" to="/system/operation_mode/state"/>
+    <remap from="~/input/drone_pose" to="$(var input_drone_pose)"/>
+    <remap from="~/input/enable" to="$(var input_enable)"/>
+    <remap from="~/input/watchdog" to="/follow/watchdog/alive"/>
+    <remap from="~/output/status" to="/follow/status"/>
+    <remap from="~/output/velocity_limit" to="/planning/scenario_planning/max_velocity_candidates"/>
+    <remap from="~/output/clear_velocity_limit" to="/planning/scenario_planning/clear_velocity_limit"/>
+    <remap from="~/service/clear_route" to="/planning/clear_route"/>
+    <remap from="~/service/set_lanelet_route" to="/planning/set_lanelet_route"/>
+  </node>
+
+  <node pkg="autoware_follow_manager" exec="follow_watchdog_node" name="follow_watchdog" output="both" respawn="true" respawn_delay="0.2">
+    <remap from="~/input/enable" to="$(var input_enable)"/>
+    <remap from="~/input/status" to="/follow/status"/>
+    <remap from="~/input/odometry" to="/localization/kinematic_state"/>
+    <remap from="~/output/alive" to="/follow/watchdog/alive"/>
+    <remap from="~/output/holding" to="/follow/watchdog/holding"/>
+    <remap from="~/output/velocity_limit" to="/planning/scenario_planning/max_velocity_candidates"/>
+    <remap from="~/output/clear_velocity_limit" to="/planning/scenario_planning/clear_velocity_limit"/>
+  </node>
+
+  <!-- RViz only -->
+  <node pkg="autoware_follow_manager" exec="drone_trail_node" name="drone_trail" output="both">
+    <remap from="~/input/enable" to="$(var input_enable)"/>
+    <remap from="~/input/drone_pose" to="$(var input_drone_pose)"/>
+    <remap from="~/output/trail" to="/follow/drone_trail"/>
+  </node>
+</launch>
