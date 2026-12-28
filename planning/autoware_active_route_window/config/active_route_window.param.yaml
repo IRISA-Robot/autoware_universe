@@ -6,6 +6,10 @@
     # How far ahead of ego the window reaches when nothing overlaps [m] (behavior_path_planner's
     # forward_path_length).
     forward_distance_m: 300.0
+    # Where the route comes back over itself the window is cut. With less than min_forward_distance_m
+    # left up to the cut, road more than min_backward_distance_m behind ego is given up to lift it [m].
+    min_forward_distance_m: 6.0
+    min_backward_distance_m: 3.0
     # Ego is "on" a route segment up to this far outside it; the furthest one along the route
     # within it wins, so the window hands over at a seam as soon as ego reaches it [m].
     tie_tolerance_m: 0.5

@@ -14,6 +14,7 @@
 
 #include "autoware/behavior_path_planner_common/utils/path_direction_utils.hpp"
 
+#include <autoware_lanelet2_extension/utility/utilities.hpp>
 #include <autoware_utils/math/normalization.hpp>
 
 #include <cmath>
@@ -23,9 +24,24 @@
 
 namespace autoware::behavior_path_planner::utils
 {
+namespace
+{
+// The map loader stores a centerline point every 5 m, so a lanelet shorter than that is one chord
+// and a tight bend has no direction at its ends: two smoothly joined halves of a U-bend read as a
+// 130 degree flip, and the robot backing around it stopped there. Look at the bend itself.
+lanelet::ConstLineString3d fineCenterline(const lanelet::ConstLanelet & llt)
+{
+  constexpr double resolution = 0.5;  // [m]
+  if (llt.leftBound().size() < 2 || llt.rightBound().size() < 2) {
+    return llt.centerline();
+  }
+  return lanelet::utils::generateFineCenterline(llt, resolution);
+}
+}  // namespace
+
 double laneletEntryTangentRad(const lanelet::ConstLanelet & llt)
 {
-  const auto & centerline = llt.centerline();
+  const auto centerline = fineCenterline(llt);
   if (centerline.size() < 2) {
     return 0.0;
   }
@@ -36,7 +52,7 @@ double laneletEntryTangentRad(const lanelet::ConstLanelet & llt)
 
 double laneletExitTangentRad(const lanelet::ConstLanelet & llt)
 {
-  const auto & centerline = llt.centerline();
+  const auto centerline = fineCenterline(llt);
   const size_t n = centerline.size();
   if (n < 2) {
     return 0.0;

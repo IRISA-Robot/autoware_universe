@@ -65,14 +65,16 @@ std::optional<size_t> select_ego_segment(
  * @details Behind: segments are added until backward_m is covered -- always, since they carry
  *          the drivable area ego's body still sweeps.  Ahead: segments are added until forward_m is
  *          covered, stopping before the first one that overlaps any earlier segment in the window.
- *          The cut lifts once the overlapped segment is more than backward_m behind ego, so the
- *          route needs at least backward_m (plus a braking distance) without overlap before each
- *          place it comes back over itself.  Ego's own segment is always in the window.
+ *          The cut lifts once the overlapped segment is more than backward_m behind ego, or, when
+ *          less than min_forward_m is left up to the cut, as soon as it is min_backward_m behind.
+ *          So the route needs at least min_backward_m (plus a braking distance) without overlap
+ *          before each place it comes back over itself.  Ego's own segment is always in the window.
  * @param ego_arc_m how far along its segment ego is
  */
 Window compute_window(
   size_t ego_segment, double ego_arc_m, const std::vector<double> & segment_lengths_m,
-  const ConflictMatrix & conflicts, double backward_m, double forward_m);
+  const ConflictMatrix & conflicts, double backward_m, double forward_m, double min_forward_m = 0.0,
+  double min_backward_m = 0.0);
 
 }  // namespace autoware::active_route_window
 

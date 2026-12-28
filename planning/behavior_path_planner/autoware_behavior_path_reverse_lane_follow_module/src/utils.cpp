@@ -16,9 +16,13 @@
 
 #include "autoware/behavior_path_planner_common/utils/path_direction_utils.hpp"
 
+#include <autoware/lanelet2_utils/conversion.hpp>
+#include <autoware/lanelet2_utils/geometry.hpp>
 #include <autoware/motion_utils/trajectory/trajectory.hpp>
 #include <autoware_utils/geometry/geometry.hpp>
 #include <rclcpp/rclcpp.hpp>
+
+#include <tf2/utils.h>
 
 #include <algorithm>
 #include <cmath>
@@ -248,6 +252,17 @@ std::optional<RouteReversedFollow> buildRouteReversedFollowPath(
     ego_pose.position.x, ego_pose.position.y, current_lanelet.id(), current_lanelet.inverted(),
     route_handler->isLaneletInvertedInRoute(current_lanelet));
 
+  // The route may take a lanelet against its direction with the nose in front (it came in through a
+  // turn that meets it head on). Backing up is for a robot whose nose points away from its travel;
+  // the other one is driven by ordinary lane following.
+  if (require_inverted_lanelet) {
+    const double travel = autoware::experimental::lanelet2_utils::get_lanelet_angle(
+      current_lanelet,
+      autoware::experimental::lanelet2_utils::from_ros(ego_pose.position).basicPoint());
+    const double off = autoware_utils::normalize_radian(travel - tf2::getYaw(ego_pose.orientation));
+    if (std::abs(off) < M_PI / 2.0) return std::nullopt;
+  }
+
   // following()/previous() on routing_graph_ptr_ already resolve correctly for an inverted
   // ConstLanelet (verified by the Phase-0 spike), so "forward"/"backward" here already mean
   // ahead-of/behind-ego in the actual direction of travel, not map/centerline-index order.
@@ -383,7 +398,11 @@ std::optional<RouteReversedFollow> buildRouteReversedFollowPath(
       seq_str.c_str(), trimmed_str.c_str(), touches_inverted_lanelet);
   }
 
-  if (!touches_inverted_lanelet && require_inverted_lanelet) {
+  // Here the nose points away from the travel (checked above), so it is backing up even where the
+  // route happens to use lanelets along their own direction -- as long as they may be driven both
+  // ways; elsewhere the label still decides.
+  const bool either_way = RouteHandler::isBidirectionalDrivingLanelet(current_lanelet);
+  if (!touches_inverted_lanelet && require_inverted_lanelet && !either_way) {
     // No actual reverse-in-route segment anywhere in the continuous run touching ego -- this
     // activation trigger does not apply; the caller should fall back to the (still-supported
     // standalone) retrace-request trigger.

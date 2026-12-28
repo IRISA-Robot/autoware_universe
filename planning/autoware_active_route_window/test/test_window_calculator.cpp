@@ -108,6 +108,29 @@ TEST(ComputeWindow, KeepsTheLaneletJustLeftAndThePathEndClearOfEgo)
   EXPECT_GT(closest_cut_end, 15.0);
 }
 
+TEST(ComputeWindow, AShortLoopNeverLeavesEgoStandingAtTheCut)
+{
+  // up W, along N, down B, back along F, which crosses W: W ends 8.6 m before F begins
+  const std::vector<double> lengths{6.0, 5.6, 3.0, 7.0, 5.0};
+  ConflictMatrix c(5, std::vector<bool>(5, false));
+  c[0][3] = c[3][0] = true;
+  EXPECT_EQ(compute_window(2, 3.0, lengths, c, 10.0, 300.0).end, 2u);  // the old rule: stuck here
+  double least = 1e9;
+  for (size_t k = 0; k < 4; ++k) {
+    for (double arc = 0.0; arc <= lengths[k]; arc += 0.1) {
+      const auto w = compute_window(k, arc, lengths, c, 10.0, 300.0, 6.0, 3.0);
+      EXPECT_FALSE(w.begin == 0 && w.end >= 3) << "both passes at ego " << k << " arc " << arc;
+      double ahead = lengths[k] - arc;
+      for (size_t j = k + 1; j <= w.end; ++j) ahead += lengths[j];
+      if (w.end + 1 < lengths.size()) least = std::min(least, ahead);
+    }
+  }
+  EXPECT_GT(least, 5.0);
+  // not while the overlapped one is still under the body, and not with plenty of road ahead
+  EXPECT_EQ(compute_window(1, 2.0, {6.0, 3.0, 2.0, 7.0, 5.0}, c, 10.0, 300.0, 6.0, 3.0).end, 2u);
+  EXPECT_EQ(compute_window(1, 1.0, lengths, c, 10.0, 300.0, 6.0, 3.0).begin, 0u);
+}
+
 TEST(ComputeWindow, NothingOverlapsMeansTheWholeRouteAhead)
 {
   const ConflictMatrix none(8, std::vector<bool>(8, false));

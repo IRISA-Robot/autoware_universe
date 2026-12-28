@@ -64,6 +64,8 @@ private:
 
   double backward_distance_m_{};
   double forward_distance_m_{};
+  double min_forward_distance_m_{6.0};
+  double min_backward_distance_m_{3.0};
   double tie_tolerance_m_{};
   double max_drift_m_{};
   double max_ego_distance_m_{};

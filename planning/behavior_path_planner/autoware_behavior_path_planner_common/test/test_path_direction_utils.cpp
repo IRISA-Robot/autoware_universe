@@ -206,6 +206,36 @@ TEST(PathDirectionUtils, isHeadingContinuousAcross)
     lanelet::ConstLanelet(b).invert(), lanelet::ConstLanelet(a).invert()));
 }
 
+// A U-bend of 1.2 m radius split at its apex: with one centerline chord per half (what the map
+// loader stores for lanelets under 5 m) the halves differ by more than 100 degrees.
+TEST(PathDirectionUtils, tightBendSplitAtItsApexIsContinuous)
+{
+  const auto half = [](const lanelet::Id id, const double from) {
+    lanelet::LineString3d left(id + 1), right(id + 2);
+    const auto add = [&](const double x, const double y, const double dx, const double dy) {
+      left.push_back(lanelet::Point3d(lanelet::utils::getId(), x - 0.7 * dy, y + 0.7 * dx, 0.0));
+      right.push_back(lanelet::Point3d(lanelet::utils::getId(), x + 0.7 * dy, y - 0.7 * dx, 0.0));
+    };
+    if (from < 0.0) add(-2.0, -1.2, 1.0, 0.0);
+    for (int i = 0; i <= 9; ++i) {
+      const double a = from + i * M_PI / 18.0;
+      add(1.2 * std::cos(a), 1.2 * std::sin(a), -std::sin(a), std::cos(a));
+    }
+    if (from >= 0.0) add(-2.0, 1.2, -1.0, 0.0);
+    lanelet::Lanelet llt(id, left, right);
+    lanelet::LineString3d chord(id + 3);
+    chord.push_back(lanelet::Point3d(lanelet::utils::getId(), from < 0 ? -2.0 : 1.2, from < 0 ? -1.2 : 0.0, 0.0));
+    chord.push_back(lanelet::Point3d(lanelet::utils::getId(), from < 0 ? 1.2 : -2.0, from < 0 ? 0.0 : 1.2, 0.0));
+    llt.setCenterline(chord);
+    return llt;
+  };
+  const lanelet::ConstLanelet a = half(100, -M_PI / 2.0);
+  const lanelet::ConstLanelet b = half(200, 0.0);
+  EXPECT_TRUE(isHeadingContinuousAcross(a, b));
+  EXPECT_TRUE(isHeadingContinuousAcross(b.invert(), a.invert()));
+  EXPECT_FALSE(isHeadingContinuousAcross(a, a.invert()));
+}
+
 TEST(PathDirectionUtils, turnDirectionSwapsOnInvertedLanelet)
 {
   auto llt = make_straight_lanelet(4, 0, 0, 10, 0);

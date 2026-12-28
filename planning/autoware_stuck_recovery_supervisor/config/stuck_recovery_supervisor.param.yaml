@@ -496,12 +496,17 @@
       - "lane_change_right"
       - "rear_collision_checker"
       - "intersection_collision_checker"
+      # 2026-12-27: the robot waits for the drone (follow_watchdog: while follow_manager is down)
+      - "follow_manager"
+      - "follow_watchdog"
 
     # 2026-11-23: legit stops of these modules never run out of map_stop_patience_sec -- they
     # wait for traffic on purpose and may hold for minutes (common_crossing waited 72 s).
     unbounded_legit_factor_topics:
       - "road_crossing"
       - "common_crossing"
+      - "follow_manager"
+      - "follow_watchdog"
 
     # [CROSSING-FENCE 2026-12-08] Recovery / TRANSIT never carry the robot into a
     # pre_road_crossing / pre_common_crossing lanelet ahead on the route (nor from a pre onto its

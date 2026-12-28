@@ -34,6 +34,8 @@ ActiveRouteWindowNode::ActiveRouteWindowNode(const rclcpp::NodeOptions & options
 {
   backward_distance_m_ = declare_parameter<double>("backward_distance_m", 10.0);
   forward_distance_m_ = declare_parameter<double>("forward_distance_m", 300.0);
+  min_forward_distance_m_ = declare_parameter<double>("min_forward_distance_m", 6.0);
+  min_backward_distance_m_ = declare_parameter<double>("min_backward_distance_m", 3.0);
   tie_tolerance_m_ = declare_parameter<double>("tie_tolerance_m", 0.5);
   max_drift_m_ = declare_parameter<double>("max_drift_m", 1.0);
   max_ego_distance_m_ = declare_parameter<double>("max_ego_distance_m", 3.0);
@@ -158,7 +160,7 @@ void ActiveRouteWindowNode::on_timer()
   const double ego_arc = lanelet::geometry::toArcCoordinates(centerline, ego).length;
   const auto window = compute_window(
     *ego_segment, ego_arc, segment_lengths_m_, conflicts_, backward_distance_m_,
-    forward_distance_m_);
+    forward_distance_m_, min_forward_distance_m_, min_backward_distance_m_);
 
   msg.valid = true;
   msg.begin_segment = static_cast<uint32_t>(window.begin);

@@ -490,6 +490,19 @@ void PlannerManager::updateCurrentRouteLanelet(
 
   auto opt = autoware::experimental::lanelet2_utils::get_closest_lanelet_within_constraint(
     lanelet_sequence, pose, p.ego_nearest_dist_threshold, p.ego_nearest_yaw_threshold);
+  // On a route driven in reverse the yaw check rejects the very lanelet ego is in. Where the route
+  // winds (around a pillar), it then picks the opposite leg, up to dist_threshold away, and ego is
+  // taken to be out of route. A lanelet that contains ego comes before one that does not.
+  if (opt.has_value() && !lanelet::utils::isInLanelet(pose, *opt)) {
+    if (lanelet::utils::isInLanelet(pose, current_route_lanelet_->value())) {
+      opt = current_route_lanelet_->value();
+    } else {
+      const auto containing = std::find_if(
+        lanelet_sequence.begin(), lanelet_sequence.end(),
+        [&](const auto & lane) { return lanelet::utils::isInLanelet(pose, lane); });
+      if (containing != lanelet_sequence.end()) opt = *containing;
+    }
+  }
   if (opt.has_value()) {
     closest_lane = *opt;
   }

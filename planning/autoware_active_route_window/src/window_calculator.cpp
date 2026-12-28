@@ -165,7 +165,8 @@ std::optional<size_t> select_ego_segment(
 
 Window compute_window(
   const size_t ego_segment, const double ego_arc_m, const std::vector<double> & segment_lengths_m,
-  const ConflictMatrix & conflicts, const double backward_m, const double forward_m)
+  const ConflictMatrix & conflicts, const double backward_m, const double forward_m,
+  const double min_forward_m, const double min_backward_m)
 {
   const size_t n = segment_lengths_m.size();
   Window window{ego_segment, ego_segment};
@@ -181,6 +182,14 @@ Window compute_window(
   // left the footprint outside the drivable area and path_optimizer stopped the robot there.
   double behind = std::max(0.0, ego_arc_m);
   for (size_t i = ego_segment; i-- > 0 && behind < backward_m;) {
+    // The cut ahead was lifted early for the pass ego is on now: do not take the other one back in.
+    bool under_later_pass = false;
+    for (size_t j = i + 2; j <= ego_segment; ++j) {
+      under_later_pass = under_later_pass || conflict(i, j);
+    }
+    if (under_later_pass && min_forward_m > 0.0 && behind >= min_backward_m) {
+      break;
+    }
     window.begin = i;
     behind += segment_lengths_m.at(i);
   }
@@ -189,15 +198,27 @@ Window compute_window(
   // ego moves on and the overlapped segment falls out of the window behind.
   double ahead = std::max(0.0, segment_lengths_m.at(ego_segment) - ego_arc_m);
   for (size_t j = ego_segment + 1; j < n && ahead < forward_m; ++j) {
-    bool overlaps_earlier = false;
+    std::optional<size_t> overlapped;  // the last one in the window that j lies over
     for (size_t i = window.begin; i + 2 <= j; ++i) {
       if (conflict(i, j)) {
-        overlaps_earlier = true;
-        break;
+        overlapped = i;
       }
     }
-    if (overlaps_earlier) {
-      break;
+    if (overlapped) {
+      // About to run out of road: on a short loop the overlapped segment never gets backward_m
+      // behind, and ego would stand at the cut for good.  Give up road behind instead, as long as
+      // min_backward_m of it stays for the drivable area under the body.
+      double left_behind = -std::numeric_limits<double>::max();
+      if (*overlapped < ego_segment) {
+        left_behind = std::max(0.0, ego_arc_m);
+        for (size_t i = *overlapped + 1; i < ego_segment; ++i) {
+          left_behind += segment_lengths_m.at(i);
+        }
+      }
+      if (ahead >= min_forward_m || left_behind < min_backward_m) {
+        break;
+      }
+      window.begin = *overlapped + 1;
     }
     window.end = j;
     ahead += segment_lengths_m.at(j);
