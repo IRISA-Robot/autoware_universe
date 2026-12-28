@@ -41,7 +41,8 @@
     cloud_timeout: 1.0       # [s] without lidar the robot stands still
     obstacle_body: 0.25      # [m] room the body keeps; nearer on the way ahead: stop before it
     obstacle_cable: 0.25     # [m] the same for the cable, seen from above
-    obstacle_stop: 0.4       # [m] stop this much before the place where it would get too near
+    obstacle_stop: 0.8       # [m] stop this much before the place where it would get too near (0.4 -> 0.8 2026-12-28: stop farther away)
+    obstacle_body_rear: 1.43 # [m] base_link to the rear of the body with the rear extension, for the obstacle stop only (= self_crop min_x, AEB rear_overhang); plans keep 0.3
     obstacle_look: 3.0       # [m] of way looked at
     obstacle_wait: 4.0       # [s] then a way around is planned, and again after every `obstacle_again`
     obstacle_again: 6.0      # [s]

@@ -172,6 +172,7 @@ public:
     get("obstacle_body", obstacle_body_);
     get("obstacle_cable", obstacle_cable_);
     get("obstacle_stop", obstacle_stop_);
+    obstacle_body_rear_ = declare_parameter<double>("obstacle_body_rear", 0.3);
     get("obstacle_look", obstacle_look_);
     get("obstacle_wait", obstacle_wait_);
     get("obstacle_again", obstacle_again_);
@@ -910,7 +911,8 @@ private:
   /// How far the robot may go on its leg before body or cable come too near to something [m].
   double free_way(const Leg & leg, std::string & what) const
   {
-    const cable::Param c;
+    cable::Param c;
+    c.rear = obstacle_body_rear_;   // the body as it is now (rear extension), for obstacles only
     // Standing next to somebody it may still leave: only what gets nearer than now counts.
     const double here = obstacles_.body(robot_->x, robot_->y, robot_->yaw, c);
     const double here_line = drone_ ? obstacles_.line(robot_->x, robot_->y, robot_->yaw, *drone_, c) : 9.0;
@@ -977,9 +979,8 @@ private:
     if (target_.empty() || plan_) return;
     // Another target half-way: a drone on its old flight would be somewhere else when the plan is there.
     constexpr uint16_t TAKE_OFF = 3;
-    constexpr uint16_t INSPECT = 4;
-    if (drone_state_ == INSPECT && now_s() > t_command_ + 1.0) command(DroneCommand::Request::HOVER);
-    if (drone_state_ == TAKE_OFF || drone_state_ == INSPECT) t_target_ = now_s();
+    if (inspects() && now_s() > t_command_ + 1.0) command(DroneCommand::Request::HOVER);
+    if (drone_state_ == TAKE_OFF || inspects()) t_target_ = now_s();
     if (now_s() - t_target_ < 0.2 || pending_.valid() || !failed_.empty()) return;
     if (!have_maps_ || !fresh_robot() || !fresh_drone() || std::abs(robot_v_) > 0.02) return;
     // The flight begins where the drone is: let it come to rest. Not for ever, it may sway.
@@ -1296,12 +1297,13 @@ private:
       text, sizeof(text),
       "{\"state\": \"%s\", \"target\": \"%s\", \"why\": \"%s\", \"drone_s\": %.2f, \"flight\": %.2f, "
       "\"leg\": %zu, \"legs\": %zu, \"behind\": %.2f, \"cable\": %.2f, \"speed\": %.2f, \"drone_held\": %s, "
-      "\"part\": \"%s\", \"part_n\": %zu, \"parts\": %zu}",
+      "\"part\": \"%s\", \"part_n\": %zu, \"parts\": %zu, \"begin\": %.2f}",
       target_.empty() ? "IDLE" : !failed_.empty() ? "FAILED" : !plan_ ? "PLANNING" : done_ ? "DONE" : "FOLLOW",
       target_.c_str(), why.c_str(), plan_ ? plan_->offset + drone_s_ : 0.0,
       plan_ ? plan_->offset + plan_->s.back() : 0.0, leg_,
       plan_ ? plan_->legs.size() : 0, behind, cable, speed, held_ ? "true" : "false",
-      on_tour() ? parts_[part_].c_str() : "", on_tour() ? part_ + 1 : 0, on_tour() ? parts_.size() : 0);
+      on_tour() ? parts_[part_].c_str() : "", on_tour() ? part_ + 1 : 0, on_tour() ? parts_.size() : 0,
+      plan_ ? plan_->offset + plan_->begin : -1.0);
     std_msgs::msg::String m;
     m.data = text;
     pub_status_->publish(m);
@@ -1311,16 +1313,15 @@ private:
   /// The drone waits while the robot is behind or can not go on, and is let go again by us only.
   void hold_drone(const bool trouble, const double behind)
   {
-    constexpr uint16_t INSPECT = 4;
     constexpr uint16_t HOVER = 6;
     if (now_s() < t_command_ + 1.0) return;
-    if (!held_ && drone_state_ == INSPECT && (trouble || behind > hover_behind_)) {
+    if (!held_ && inspects() && (trouble || behind > hover_behind_)) {
       command(DroneCommand::Request::HOVER);
       held_ = true;
     } else if (held_ && auto_ && !trouble && behind < resume_behind_) {
       if (drone_state_ == HOVER) command(DroneCommand::Request::RESUME);
-      if (drone_state_ == INSPECT) held_ = false;
-    } else if (held_ && drone_state_ == INSPECT) {
+      if (inspects()) held_ = false;
+    } else if (held_ && inspects()) {
       command(DroneCommand::Request::HOVER);  // it did not hear it
     }
   }
@@ -1329,9 +1330,8 @@ private:
   void hold_stray()
   {
     constexpr uint16_t TAKE_OFF = 3;
-    constexpr uint16_t INSPECT = 4;
     if (drone_state_ == 0 || drone_state_ == TAKE_OFF || now_s() < t_command_ + 1.0) return;
-    if (drone_state_ == INSPECT) {
+    if (inspects()) {
       RCLCPP_ERROR(get_logger(), "the robot does not follow the drone any more: drone told to hover");
       command(DroneCommand::Request::HOVER);
     } else {
@@ -1442,6 +1442,7 @@ private:
     double time_limit{1500.0}, lateral{0.25}, longitudinal{0.5}, angle{30.0}, radius{1.3};
     int max_cusps{2};
   } astar_;
+  double obstacle_body_rear_{0.3};  // [m] base_link to the rear of the body, for the obstacle stop
   bool replan_off_path_{true};
   bool replan_on_obstacle_{false};  // false: before an obstacle it only stands (and the drone hovers)   // robot beside its path: planned again from where it is
   double replan_stuck_s_{3.0};   // told to drive but standing this long: planned again; <= 0: never
@@ -1479,6 +1480,8 @@ private:
   bool again_failed_{false};
   cable::Drone drone_rest_{};  // where it was when it last moved
   uint16_t drone_state_{0};
+  /// flies a path: the main inspection (4) or an interruption of it (5, the real drone)
+  bool inspects() const { return drone_state_ == 4 || drone_state_ == 5; }
   std::string tour_;                // the last tour, also while another target is inspected
   std::vector<std::string> parts_;
   size_t part_{0};
