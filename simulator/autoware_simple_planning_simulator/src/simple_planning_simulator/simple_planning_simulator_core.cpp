@@ -235,6 +235,20 @@ SimplePlanningSimulator::SimplePlanningSimulator(const rclcpp::NodeOptions & opt
     y_stddev_ = declare_parameter("y_stddev", 0.0001);
   }
 
+  // localization error
+  if (declare_parameter("localization_error.enable", false)) {
+    const auto four = [this](const char * name) {
+      const auto v = declare_parameter<std::vector<double>>(name);
+      if (v.size() != 4) throw std::invalid_argument(std::string(name) + " needs 4 values");
+      return LocalizationError::Four{v[0], v[1], v[2], v[3]};
+    };
+    const auto seed = declare_parameter<int64_t>("localization_error.seed", 0);
+    localization_error_.emplace(
+      four("localization_error.standing"), four("localization_error.driving"),
+      seed ? static_cast<uint32_t>(seed) : std::random_device{}());
+    pub_true_odom_ = create_publisher<Odometry>("~/output/true_odometry", QoS{1});
+  }
+
   // control mode
   current_control_mode_.mode = ControlModeReport::AUTONOMOUS;
   current_manual_gear_cmd_.command = GearCommand::PARK;
@@ -594,8 +608,10 @@ void SimplePlanningSimulator::on_timer()
   }
 
   // publish vehicle state
-  publish_odometry(current_odometry_);
-  publish_pose(current_odometry_);
+  const Odometry seen =
+    localization_error_ ? with_localization_error(current_odometry_) : current_odometry_;
+  publish_odometry(seen);
+  publish_pose(seen);
   publish_velocity(current_velocity_);
   publish_acceleration();
   publish_imu();
@@ -604,7 +620,7 @@ void SimplePlanningSimulator::on_timer()
   publish_gear_report();
   publish_turn_indicators_report();
   publish_hazard_lights_report();
-  publish_tf(current_odometry_);
+  publish_tf(seen);
 
   if (enable_pub_steer_) {
     publish_steering(current_steer_);
@@ -919,6 +935,39 @@ void SimplePlanningSimulator::add_measurement_noise(
   vel.longitudinal_velocity += static_cast<double>(velocity_noise);
 
   steer.steering_tire_angle += static_cast<double>((*n.steer_dist_)(*n.rand_engine_));
+}
+
+Odometry SimplePlanningSimulator::with_localization_error(const Odometry & odometry)
+{
+  Odometry truth = odometry;
+  truth.header.frame_id = origin_frame_id_;
+  truth.header.stamp = get_clock()->now();
+  truth.child_frame_id = "true_" + simulated_frame_id_;
+  pub_true_odom_->publish(truth);
+  tf2_msgs::msg::TFMessage tf;
+  tf.transforms.resize(1);
+  tf.transforms[0].header = truth.header;
+  tf.transforms[0].child_frame_id = truth.child_frame_id;
+  tf.transforms[0].transform.translation.x = truth.pose.pose.position.x;
+  tf.transforms[0].transform.translation.y = truth.pose.pose.position.y;
+  tf.transforms[0].transform.translation.z = truth.pose.pose.position.z;
+  tf.transforms[0].transform.rotation = truth.pose.pose.orientation;
+  pub_tf_->publish(tf);
+
+  const auto e =
+    localization_error_->update(1e-3 * timer_sampling_time_ms_, odometry.twist.twist.linear.x);
+  Odometry seen = odometry;
+  auto & pose = seen.pose.pose;
+  const double yaw = tf2::getYaw(pose.orientation);
+  pose.position.x += e[0] * std::cos(yaw) - e[1] * std::sin(yaw);
+  pose.position.y += e[0] * std::sin(yaw) + e[1] * std::cos(yaw);
+  pose.position.z += e[2];
+  tf2::Quaternion q;
+  tf2::fromMsg(pose.orientation, q);
+  tf2::Quaternion turn;
+  turn.setRPY(0.0, 0.0, e[3]);
+  pose.orientation = tf2::toMsg(turn * q);
+  return seen;
 }
 
 void SimplePlanningSimulator::set_initial_state_with_transform(

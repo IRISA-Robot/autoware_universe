@@ -15,6 +15,7 @@
 #ifndef AUTOWARE__SIMPLE_PLANNING_SIMULATOR__SIMPLE_PLANNING_SIMULATOR_CORE_HPP_
 #define AUTOWARE__SIMPLE_PLANNING_SIMULATOR__SIMPLE_PLANNING_SIMULATOR_CORE_HPP_
 
+#include "autoware/simple_planning_simulator/localization_error.hpp"
 #include "autoware/simple_planning_simulator/utils/steering_mode_mock.hpp"
 #include "autoware/simple_planning_simulator/vehicle_model/sim_model_interface.hpp"
 #include "autoware/simple_planning_simulator/visibility_control.hpp"
@@ -233,6 +234,12 @@ private:
   DeltaTime delta_time_{};  //!< @brief to calculate delta time
 
   MeasurementNoiseGenerator measurement_noise_{};  //!< @brief for measurement noise
+
+  // The stack gets the pose with this error; the true one goes to ~/output/true_odometry and to the
+  // frame true_base_link. Without it: neither, and the pose is exact.
+  std::optional<LocalizationError> localization_error_;
+  rclcpp::Publisher<Odometry>::SharedPtr pub_true_odom_;
+  Odometry with_localization_error(const Odometry & odometry);
 
   double x_stddev_ = 0.0;  //!< @brief x standard deviation for dummy covariance in map coordinate
   double y_stddev_ = 0.0;  //!< @brief y standard deviation for dummy covariance in map coordinate
