@@ -11,6 +11,7 @@
 
   <depend>autoware_adapi_v1_msgs</depend>
   <depend>autoware_follow_manager_msgs</depend>
+  <depend>autoware_freespace_planning_algorithms</depend>
   <depend>autoware_internal_planning_msgs</depend>
   <depend>autoware_planning_factor_interface</depend>
   <depend>autoware_lanelet2_extension</depend>

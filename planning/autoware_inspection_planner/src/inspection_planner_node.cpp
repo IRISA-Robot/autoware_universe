@@ -13,6 +13,7 @@
 #include "autoware/inspection_planner/maps.hpp"
 #include "autoware/inspection_planner/obstacles.hpp"
 
+#include <autoware/freespace_planning_algorithms/astar_search.hpp>
 #include <autoware/planning_factor_interface/planning_factor_interface.hpp>
 #include <rclcpp/rclcpp.hpp>
 
@@ -24,6 +25,7 @@
 #include <autoware_perception_msgs/msg/predicted_objects.hpp>
 #include <autoware_planning_msgs/msg/trajectory.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -33,6 +35,7 @@
 
 #include <lanelet2_core/LaneletMap.h>
 #include <tf2/LinearMath/Transform.h>
+#include <tf2/utils.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
@@ -136,6 +139,35 @@ public:
     get("resume_behind", resume_behind_);
     get("cable_min", cable_min_);
     use_obstacles_ = declare_parameter<bool>("use_obstacles", true);
+    check_under_flight_ = declare_parameter<bool>("check_under_flight", false);
+    check_cable_obstacles_ = declare_parameter<bool>("check_cable_obstacles", false);
+    hover_only_for_obstacles_ = declare_parameter<bool>("hover_only_for_obstacles", true);
+    // The tightest the robot can turn, for the plans (cable::Param: `turn` rad per `step` m at full lock).
+    const double radius = declare_parameter<double>("min_turn_radius", robot_param_.step / robot_param_.turn);
+    if (!(radius >= 0.3 && radius <= 10.0)) throw std::invalid_argument("min_turn_radius out of 0.3..10 m");
+    robot_param_.turn = robot_param_.step / radius;
+    // Fewer K-turns: the cheap-gear second search off (w_gear_low = w_gear), longer legs.
+    robot_param_.w_gear_low = declare_parameter<double>("w_gear_low", robot_param_.w_gear_low);
+    robot_param_.min_leg = declare_parameter<int>("min_leg_steps", robot_param_.min_leg);
+    replan_off_path_ = declare_parameter<bool>("replan_off_path", true);
+    replan_on_obstacle_ = declare_parameter<bool>("replan_on_obstacle", false);
+    replan_stuck_s_ = declare_parameter<double>("replan_stuck_s", 3.0);
+    // Ways around for the robot alone (the drone keeps its flight): Hybrid A* as in the stuck recovery.
+    astar_.use = declare_parameter<bool>("astar_detour.enable", true);
+    astar_.wait = declare_parameter<double>("astar_detour.wait", 1.5);
+    astar_.again = declare_parameter<double>("astar_detour.again", 1.0);
+    astar_.goal_ahead = declare_parameter<double>("astar_detour.goal_ahead", 2.0);
+    astar_.goal_reach = declare_parameter<double>("astar_detour.goal_reach", 10.0);
+    astar_.max_cusps = declare_parameter<int>("astar_detour.max_cusps", 2);
+    astar_.margin = declare_parameter<double>("astar_detour.margin", 0.1);
+    astar_.min_leg = declare_parameter<double>("astar_detour.min_leg", 1.5);
+    astar_.time_limit = declare_parameter<double>("astar_detour.time_limit_ms", 1500.0);
+    astar_.lateral = declare_parameter<double>("astar_detour.goal_lateral", 0.25);
+    astar_.longitudinal = declare_parameter<double>("astar_detour.goal_longitudinal", 0.5);
+    astar_.angle = declare_parameter<double>("astar_detour.goal_angle_deg", 30.0);
+    astar_.cable_fallback = declare_parameter<bool>("astar_detour.cable_fallback", false);
+    astar_.radius = radius;
+    RCLCPP_INFO(get_logger(), "plans with a turning radius of %.2f m", radius);
     get("cloud_timeout", cloud_timeout_);
     get("obstacle_body", obstacle_body_);
     get("obstacle_cable", obstacle_cable_);
@@ -451,7 +483,7 @@ private:
       const auto inspection = without_beginning(whole, skip);
       constexpr double up = 2.8;  // over the robot
       auto from = drone;
-      const cable::Param c;
+      const cable::Param c = robot_param_;
       const bool above = std::hypot(
         drone.x - (robot.x - c.drum_back * std::cos(robot.yaw)),
         drone.y - (robot.y - c.drum_back * std::sin(robot.yaw))) < 0.7;
@@ -529,11 +561,207 @@ private:
     }
   }
 
+  double detour_wait() const { return astar_.use ? astar_.wait : obstacle_wait_; }
+  double detour_again() const { return astar_.use ? astar_.again : obstacle_again_; }
+
+  /// A way around for the robot alone, as the stuck recovery finds it: Hybrid A* (the
+  /// freespace planner library with the recovery's tuning) from where the robot stands to a
+  /// point on its path at least goal_ahead past where it is blocked, on the area with the
+  /// obstacles of now.  The flight stays as it is; the cable is not looked at.  Then the old
+  /// path on from that point.
+  Plan astar_detour(
+    Plan old, const Pose robot, const double drone_s, const cable::Obstacles & obstacles,
+    const size_t leg, const double block_s) const
+  {
+    namespace fpa = autoware::freespace_planning_algorithms;
+    Plan p = old;
+    p.new_flight = false;
+    p.from = drone_s;
+    p.legs.clear();
+    try {
+      if (leg >= old.legs.size()) throw std::runtime_error("A*: no path left");
+      // the area, obstacles of now in it
+      auto floor = floor_;
+      auto space = space_;
+      obstacles.put_into(floor, space, 0.0);
+      constexpr double RES_A = 0.05;
+      constexpr double SIZE = 20.0;
+      nav_msgs::msg::OccupancyGrid g;
+      g.header.frame_id = "map";
+      g.info.resolution = RES_A;
+      g.info.width = g.info.height = static_cast<uint32_t>(SIZE / RES_A);
+      g.info.origin.position.x = robot.x - SIZE / 2;
+      g.info.origin.position.y = robot.y - SIZE / 2;
+      g.info.origin.orientation.w = 1.0;
+      g.data.resize(size_t(g.info.width) * g.info.height);
+      for (uint32_t j = 0; j < g.info.height; ++j) {
+        for (uint32_t i = 0; i < g.info.width; ++i) {
+          const double x = g.info.origin.position.x + (i + 0.5) * RES_A;
+          const double y = g.info.origin.position.y + (j + 0.5) * RES_A;
+          g.data[size_t(j) * g.info.width + i] = floor.at(x, y) < 0.01F ? 100 : 0;
+        }
+      }
+      // where it may end: on the path, past the blockage
+      const auto pose_of = [](const Point & q) {
+        geometry_msgs::msg::Pose m;
+        m.position.x = q.x;
+        m.position.y = q.y;
+        m.orientation.z = std::sin(q.yaw / 2);
+        m.orientation.w = std::cos(q.yaw / 2);
+        return m;
+      };
+      struct Goal
+      {
+        size_t leg, i;
+      };
+      std::vector<Goal> goals;
+      std::vector<geometry_msgs::msg::Pose> poses;
+      double along = 0.0;  // [m] of path from the blockage
+      double last = -1e9;
+      for (size_t l = leg; l < old.legs.size() && along < astar_.goal_reach; ++l) {
+        const auto & q = old.legs[l].points;
+        const double from = l == leg ? block_s : q.front().s;
+        for (size_t i = 0; i < q.size(); ++i) {
+          if (q[i].s < from) continue;
+          const double a = along + q[i].s - from;
+          if (a > astar_.goal_reach) break;
+          if (a < astar_.goal_ahead || a - last < 0.5) continue;
+          if (std::abs(q[i].x - robot.x) > SIZE / 2 - 1.5 || std::abs(q[i].y - robot.y) > SIZE / 2 - 1.5) continue;
+          last = a;
+          goals.push_back({l, i});
+          poses.push_back(pose_of(q[i]));
+        }
+        along += q.back().s - from;
+      }
+      if (goals.empty()) throw std::runtime_error("A*: no place on the path to go to");
+      // the search, as tuned for the stuck recovery (stuck_recovery/recovery_freespace_planner.param.yaml)
+      fpa::PlannerCommonParam c{};
+      c.time_limit = astar_.time_limit;
+      c.theta_size = 120;
+      c.curve_weight = 0.5;
+      c.reverse_weight = 0.0;
+      c.direction_change_weight = 3.0;
+      c.lateral_goal_range = astar_.lateral;
+      c.longitudinal_goal_range = astar_.longitudinal;
+      c.angle_goal_range = astar_.angle;
+      c.max_turning_ratio = 1.0;  // the turn below is the tightest already
+      c.turning_steps = 3;
+      c.obstacle_threshold = 100;
+      fpa::AstarParam a{};
+      a.search_method = "forward";
+      a.only_behind_solutions = false;
+      a.use_back = true;
+      a.adapt_expansion_distance = true;
+      a.expansion_distance = 0.5;
+      a.near_goal_distance = 2.0;
+      a.distance_heuristic_weight = 3.5;
+      a.smoothness_weight = 0.5;
+      a.obstacle_distance_weight = 1.75;
+      a.goal_lat_distance_weight = 5.0;
+      a.min_leg_length = astar_.min_leg;
+      a.back_lookahead = 0.0;
+      a.heuristic_obstacle_penalty = 2.0;
+      a.heuristic_obstacle_range = 1.0;
+      const cable::Param b{};
+      constexpr double WHEELBASE = 1.0;  // any: with this steering it turns at min_turn_radius
+      const fpa::VehicleShape shape(
+        b.front + b.rear + astar_.margin, 2 * b.half + astar_.margin, WHEELBASE,
+        std::atan(WHEELBASE / astar_.radius), b.rear + astar_.margin / 2);
+      const fpa::VehicleShape escape(
+        b.front + b.rear + 0.05, 2 * b.half + 0.05, WHEELBASE, std::atan(WHEELBASE / astar_.radius),
+        b.rear + 0.025);
+      fpa::AstarSearch search(c, shape, a);
+      search.setStartEscape(escape, 0.8, 0.35);
+      search.setMap(g);
+      Point start{robot.x, robot.y, robot.yaw, 0, 0.0};
+      if (!search.makePlan(pose_of(start), poses)) throw std::runtime_error("A*: no way around");
+      const auto & w = search.getWaypoints().waypoints;
+      if (w.size() < 2) throw std::runtime_error("A*: no way around");
+      // which goal it went to
+      const auto & end = w.back().pose.pose.position;
+      size_t best = 0;
+      for (size_t n = 1; n < goals.size(); ++n) {
+        if (std::hypot(poses[n].position.x - end.x, poses[n].position.y - end.y) <
+            std::hypot(poses[best].position.x - end.x, poses[best].position.y - end.y)) best = n;
+      }
+      const auto goal = goals[best];
+      // the drone sample it may go on with now
+      const int kd = static_cast<int>(
+        std::upper_bound(old.s.begin(), old.s.end(), drone_s + 0.02) - old.s.begin());
+      const int k = std::min(kd, old.legs[goal.leg].points[goal.i].k);
+      // waypoints into legs, a point every SPACING (the waypoint says how it was reached)
+      int cusps = 0;
+      for (size_t n = 1; n < w.size(); ++n) {
+        const auto & u = w[n - 1].pose.pose;
+        const auto & v = w[n].pose.pose;
+        const int gear = w[n].is_back ? -1 : 1;
+        const double ya = tf2::getYaw(u.orientation);
+        const double yb = tf2::getYaw(v.orientation);
+        const double d = std::hypot(v.position.x - u.position.x, v.position.y - u.position.y);
+        if (d < 1e-3) continue;
+        if (p.legs.empty() || p.legs.back().gear != gear) {
+          if (!p.legs.empty()) ++cusps;
+          p.legs.push_back({gear, {{u.position.x, u.position.y, ya, k, 0.0}}});
+        }
+        auto & q = p.legs.back().points;
+        const int m = std::max(1, static_cast<int>(std::lround(d / SPACING)));
+        const double s0 = q.back().s;
+        const double turn = std::remainder(yb - ya, 2.0 * M_PI);
+        for (int j = 1; j <= m; ++j) {
+          const double t = static_cast<double>(j) / m;
+          q.push_back(
+            {u.position.x + t * (v.position.x - u.position.x), u.position.y + t * (v.position.y - u.position.y),
+             ya + turn * t, k, s0 + d * t});
+        }
+      }
+      if (p.legs.empty()) throw std::runtime_error("A*: no way around");
+      // the old path on from the goal
+      const auto & og = old.legs[goal.leg];
+      if (p.legs.back().gear != og.gear) ++cusps;
+      if (cusps > astar_.max_cusps) {
+        throw std::runtime_error("A*: way around turns " + std::to_string(cusps) + " times, too many");
+      }
+      // from where the way around really ends (within the goal ranges): not back over a bit of it
+      const auto & e = p.legs.back().points.back();
+      Leg rest{og.gear, {e}};
+      rest.points.front().s = 0.0;
+      for (size_t i = goal.i; i < og.points.size(); ++i) {
+        const auto & r = og.points[i];
+        const double ahead = og.gear * ((r.x - e.x) * std::cos(r.yaw) + (r.y - e.y) * std::sin(r.yaw));
+        if (ahead < 0.1) continue;
+        auto q = r;
+        q.s = rest.points.back().s + std::hypot(r.x - rest.points.back().x, r.y - rest.points.back().y);
+        rest.points.push_back(q);
+      }
+      rest.points.front().k = rest.points.size() > 1 ? rest.points[1].k : k;
+      if (p.legs.back().gear == og.gear) {
+        auto & q = p.legs.back().points;
+        const double s0 = q.back().s;
+        for (size_t i = 1; i < rest.points.size(); ++i) {
+          auto r = rest.points[i];
+          r.s += s0;
+          q.push_back(r);
+        }
+      } else {
+        if (rest.points.size() > 1) p.legs.push_back(std::move(rest));
+      }
+      for (size_t l = goal.leg + 1; l < old.legs.size(); ++l) p.legs.push_back(old.legs[l]);
+    } catch (const std::exception & e) {
+      p.problem = e.what();
+      p.legs = old.legs;
+    }
+    return p;
+  }
+
   /// The rest of the flight again, from where the robot stands, around what is there now.
   Plan make_detour(
     Plan old, const Pose robot, const cable::Drone drone, const double drone_s,
-    const cable::Obstacles obstacles) const
+    const cable::Obstacles obstacles, const size_t leg, const double block_s) const
   {
+    if (astar_.use) {
+      auto a = astar_detour(old, robot, drone_s, obstacles, leg, block_s);
+      if (a.problem.empty() || !astar_.cable_fallback) return a;
+    }
     Plan p;
     p.target = old.target;
     p.piece = old.piece;
@@ -558,7 +786,7 @@ private:
       constexpr int WAIT = 14;
       p.flight.assign(WAIT, old.flight[i]);
       p.flight.insert(p.flight.end(), old.flight.begin() + i, old.flight.end());
-      cable::Planner planner(floor, space, cable::Param{}, &lanes_);
+      cable::Planner planner(floor, space, robot_param_, &lanes_);
       make_legs(planner.plan(p.flight, {robot.x, robot.y, robot.yaw}, p.goal), p);
       p.offset = old.offset + old.s[i];
       p.s = {0.0};
@@ -621,33 +849,60 @@ private:
   {
     if (objects_->header.frame_id != "map") return;
     for (const auto & o : objects_->objects) {
-      const auto & k = o.kinematics.initial_pose_with_covariance.pose;
-      const auto & size = o.shape.dimensions;
-      if (drone && drone->distance(tf2::Vector3(k.position.x, k.position.y, k.position.z)) < 0.8) continue;
-      if (std::max(size.x, size.y) > 4.0) continue;
-      const double a = yaw_of(k.orientation);
-      const auto & v = o.kinematics.initial_twist_with_covariance.twist.linear;
-      const double speed = std::hypot(v.x, v.y);
-      for (double t = 0.0; t <= (speed > 0.3 ? 1.6 : 0.0); t += 0.4) {
-        const double vx = (v.x * std::cos(a) - v.y * std::sin(a)) * t;
-        const double vy = (v.x * std::sin(a) + v.y * std::cos(a)) * t;
-        for (double i = -size.x / 2; i <= size.x / 2 + 1e-6; i += 0.1) {
-          for (double j = -size.y / 2; j <= size.y / 2 + 1e-6; j += 0.1) {
-            obstacles_.add(
-              k.position.x + vx + i * std::cos(a) - j * std::sin(a),
-              k.position.y + vy + i * std::sin(a) + j * std::cos(a), 3);
-          }
+      object_points(o, drone, [this](const double x, const double y) { obstacles_.add(x, y, 3); });
+    }
+  }
+
+  /// The footprint of an object every 0.1 m, also where it is in up to 1.6 s when it moves.
+  /// Nothing for the drone itself (seen near it) or for something larger than 4 m.
+  template <typename F>
+  static void object_points(
+    const autoware_perception_msgs::msg::PredictedObject & o, const std::optional<tf2::Vector3> & drone, F && add)
+  {
+    const auto & k = o.kinematics.initial_pose_with_covariance.pose;
+    const auto & size = o.shape.dimensions;
+    if (drone && drone->distance(tf2::Vector3(k.position.x, k.position.y, k.position.z)) < 0.8) return;
+    if (std::max(size.x, size.y) > 4.0) return;
+    const double a = yaw_of(k.orientation);
+    const auto & v = o.kinematics.initial_twist_with_covariance.twist.linear;
+    const double speed = std::hypot(v.x, v.y);
+    for (double t = 0.0; t <= (speed > 0.3 ? 1.6 : 0.0); t += 0.4) {
+      const double vx = (v.x * std::cos(a) - v.y * std::sin(a)) * t;
+      const double vy = (v.x * std::sin(a) + v.y * std::cos(a)) * t;
+      for (double i = -size.x / 2; i <= size.x / 2 + 1e-6; i += 0.1) {
+        for (double j = -size.y / 2; j <= size.y / 2 + 1e-6; j += 0.1) {
+          add(
+            k.position.x + vx + i * std::cos(a) - j * std::sin(a),
+            k.position.y + vy + i * std::sin(a) + j * std::cos(a));
         }
       }
     }
   }
 
-  /// Nobody may be below the next metre of the flight.
+  /// Nobody may be below the next metre of the flight. Only what perception recognised counts
+  /// (not UNKNOWN): the own points of the lidar also find walls, pipes and noise beside the wall
+  /// that the flight runs along, and held the robot for minutes with nobody there.
   bool obstacles_near_flight() const
   {
+    using autoware_perception_msgs::msg::ObjectClassification;
+    if (!objects_ || objects_->header.frame_id != "map" || (now() - objects_->header.stamp).seconds() > 1.0) {
+      return false;
+    }
+    const auto drone = drone_ ? std::optional<tf2::Vector3>(tf2::Vector3(drone_->x, drone_->y, drone_->z)) : std::nullopt;
+    std::vector<cable::Obstacles::P> people;
+    for (const auto & o : objects_->objects) {
+      const auto best = std::max_element(
+        o.classification.begin(), o.classification.end(),
+        [](const auto & l, const auto & r) { return l.probability < r.probability; });
+      if (best == o.classification.end() || best->label == ObjectClassification::UNKNOWN) continue;
+      object_points(o, drone, [&people](const double x, const double y) { people.push_back({x, y}); });
+    }
     for (size_t i = 0; i < plan_->flight.size() && plan_->s[i] < drone_s_ + 1.2; ++i) {
       const auto & d = plan_->flight[i];
-      if (plan_->s[i] > drone_s_ - 0.1 && obstacles_.near(d.x, d.y) < 0.4) return true;
+      if (plan_->s[i] <= drone_s_ - 0.1) continue;
+      for (const auto & q : people) {
+        if (std::hypot(q.x - d.x, q.y - d.y) < 0.4) return true;
+      }
     }
     return false;
   }
@@ -670,7 +925,7 @@ private:
       const size_t k = std::min<size_t>(q.k, plan_->flight.size() - 1);
       const double l = obstacles_.line(q.x, q.y, q.yaw, plan_->flight[k], c);
       const bool body = b < std::min(obstacle_body_, here - 0.02);
-      const bool line = l < std::min(obstacle_cable_, here_line - 0.02);
+      const bool line = check_cable_obstacles_ && l < std::min(obstacle_cable_, here_line - 0.02);
       if (body || line) {
         what = body ? "obstacle on the way" : "obstacle at the cable";
         return std::max(q.s - obstacle_stop_, robot_s_);
@@ -771,6 +1026,7 @@ private:
     robot_s_ = 0.0;
     drone_s_ = plan_->from;
     moving_ = false;
+    t_progress_ = now_s();
     RCLCPP_INFO(
       get_logger(), "%s: %.1f m of flight, %zu legs, planned in %.1f s", target_.c_str(),
       plan_->s.back(), plan_->legs.size(), now_s() - t_plan_);
@@ -928,10 +1184,14 @@ private:
         why = "drone is beside its flight";
       } else if (leg_ < legs.size() && beside > robot_off_) {
         why = "robot is beside its path";
-      } else if (cable < cable_min_ && behind < 0.1) {
+      } else if (check_cable_obstacles_ && cable < cable_min_ && behind < 0.1) {  // off with the cable check
         why = "cable is at an obstacle";
       }
-      bool blocked = why == "cable is at an obstacle";  // the way on may be another one
+      // the way on may be another one: planned again from where the robot is (as for an obstacle)
+      // An obstacle (or the cable at one) only stops it unless replan_on_obstacle: a way around may be far.
+      bool blocked = (replan_on_obstacle_ && why == "cable is at an obstacle") ||
+                     (replan_off_path_ && why == "robot is beside its path");
+      bool body_blocked = false;  // the robot stands before something in front of it
       if (use_obstacles_ && why.empty() && leg_ < legs.size()) {
         std::string what;
         if (now_s() - t_cloud_ > cloud_timeout_) {
@@ -940,12 +1200,20 @@ private:
           limit = std::max(way, robot_s_);
           // the same way as below: standing, it does not start for less than 0.25 m
           if (limit - robot_s_ < (std::abs(robot_v_) < 0.02 ? 0.3 : 0.05)) {
-            blocked = true;
+            blocked = replan_on_obstacle_;
+            body_blocked = what != "obstacle at the cable";
             why = what;
           }
         }
       }
-      if (use_obstacles_ && why.empty() && obstacles_near_flight()) {
+      // Told to drive, but it does not move (a turn sharper than it can steer, wheels stuck): plan again.
+      if (!why.empty() || leg_ >= legs.size() || !moving_ || std::abs(robot_v_) > 0.05) {
+        t_progress_ = now_s();
+      } else if (replan_stuck_s_ > 0.0 && now_s() - t_progress_ > replan_stuck_s_) {
+        why = "robot does not follow its path";
+        blocked = true;
+      }
+      if (use_obstacles_ && check_under_flight_ && why.empty() && obstacles_near_flight()) {
         why = "somebody under the way of the drone";
         blocked = drone_s_ < plan_->begin - 1.0;  // an inspection flight stays as it is: wait
       }
@@ -954,16 +1222,15 @@ private:
         if (!detour_ && now_s() - t_blocked_ > 1.0) blocked_since_.reset();  // not for a flicker
       } else if (!blocked_since_) {
         blocked_since_ = now_s();
-        t_detour_ = now_s() + obstacle_wait_ - obstacle_again_;
-      } else if (!detour_ && now_s() - t_detour_ > obstacle_again_ && std::abs(robot_v_) < 0.02 && !pending_.valid()) {
+        t_detour_ = now_s() + detour_wait() - detour_again();
+      } else if (!detour_ && now_s() - t_detour_ > detour_again() && std::abs(robot_v_) < 0.02 && !pending_.valid()) {
         t_detour_ = t_plan_ = now_s();
         detour_ = true;
         RCLCPP_INFO(get_logger(), "%s, looking for a way around", why.c_str());
         pending_ = std::async(
           std::launch::async,
-          [this, p = *plan_, r = *robot_, d = *drone_, s = drone_s_, o = obstacles_] {
-            return make_detour(p, r, d, s, o);
-          });
+          [this, p = *plan_, r = *robot_, d = *drone_, s = drone_s_, o = obstacles_, l = leg_,
+           b = std::max(limit, robot_s_)] { return make_detour(p, r, d, s, o, l, b); });
       }
       if (detour_) {
         why = "planning a way around";
@@ -990,7 +1257,19 @@ private:
       end_of_part = done_ && on_tour() && part_ + 1 < parts_.size();
       if (end_of_part) done_ = false;
       if (done_ && on_tour()) next_part();  // all of it: the next time from the beginning
-      hold_drone(!why.empty() && why != "not in autonomous mode", behind);
+      // hover_only_for_obstacles: the drone is held only while the robot stands before an
+      // obstacle in front of it (and while it looks for a way around it), never for the other
+      // reasons and never because the robot is behind.
+      if (body_blocked) {
+        obstacle_hold_ = true;
+      } else if (!blocked && !detour_) {
+        obstacle_hold_ = false;
+      }
+      if (hover_only_for_obstacles_) {
+        hold_drone(obstacle_hold_ && auto_, 0.0);
+      } else {
+        hold_drone(!why.empty() && why != "not in autonomous mode", behind);
+      }
       // On the way to a target: from where it hovers now, instead of waiting for ever.
       constexpr uint16_t HOVER = 6;
       if (why != "drone is beside its flight" || drone_state_ != HOVER || drone_s_ > plan_->begin - 1.0) {
@@ -1151,6 +1430,22 @@ private:
   double v_max_{0.5}, v_min_{0.15}, accel_{0.3}, kp_{0.8}, run_out_{0.4}, drone_timeout_{0.5}, odom_timeout_{0.5};
   double drone_off_{0.8}, robot_off_{0.5}, hover_behind_{1.2}, resume_behind_{0.4}, cable_min_{0.10};
   bool use_obstacles_{true};
+  bool check_under_flight_{false};  // "somebody under the way of the drone", off for now
+  bool check_cable_obstacles_{false};  // "obstacle at the cable" from lidar/objects, off for now
+  bool hover_only_for_obstacles_{true};  // the planner holds the drone only for an obstacle ahead
+  bool obstacle_hold_{false};
+  cable::Param robot_param_{};  // for the plans; min_turn_radius sets its turn
+  struct AstarDetour
+  {
+    bool use{true}, cable_fallback{false};
+    double wait{1.5}, again{1.0}, goal_ahead{2.0}, goal_reach{10.0}, margin{0.1}, min_leg{1.5};
+    double time_limit{1500.0}, lateral{0.25}, longitudinal{0.5}, angle{30.0}, radius{1.3};
+    int max_cusps{2};
+  } astar_;
+  bool replan_off_path_{true};
+  bool replan_on_obstacle_{false};  // false: before an obstacle it only stands (and the drone hovers)   // robot beside its path: planned again from where it is
+  double replan_stuck_s_{3.0};   // told to drive but standing this long: planned again; <= 0: never
+  double t_progress_{0.0};
   double cloud_timeout_{1.0}, obstacle_body_{0.25}, obstacle_cable_{0.25}, obstacle_stop_{0.4};
   double obstacle_look_{3.0}, obstacle_wait_{4.0}, obstacle_again_{6.0};
   cable::Obstacles obstacles_;

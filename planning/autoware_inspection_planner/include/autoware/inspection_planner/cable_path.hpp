@@ -93,6 +93,7 @@ public:
   {
     const double w = p_.w_gear; std::vector<Step> a; double bad = 1e9;
     try { a = search(D, start, goal); bad = faults(a, D, goal); if (bad <= 0) return a; } catch (const std::runtime_error &) { if (w <= p_.w_gear_low) throw; }
+    if (w <= p_.w_gear_low) return a;  // no cheap gears allowed (w_gear_low >= w_gear): the first one, faults or not
     p_.w_gear = std::min(w, p_.w_gear_low); std::vector<Step> b;
     try { b = search(D, start, goal); } catch (const std::runtime_error &) { p_.w_gear = w; if (a.empty()) throw; return a; }
     p_.w_gear = w; return a.empty() || faults(b, D, goal) < bad - .05 ? b : a;

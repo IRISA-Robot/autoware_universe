@@ -2,6 +2,9 @@
   ros__parameters:
     data_dir: ""             # lantai.bin (floor inside the polygon), ruang.bin (space), TARGET.txt (flights)
     v_max: 0.5               # [m/s]
+    min_turn_radius: 1.3     # [m] tightest turn of the plans, at the rear axle. 1.0 = the old built-in value (4WS). Front steering only: wheelbase 0.815 / tan(0.6 rad) = 1.19 m, + margin
+    w_gear_low: 40.0         # cost of a gear change in the second search (when the first lags / ends elsewhere). 2 = old: K-turns almost free; 40 (= w_gear): no cheap second search
+    min_leg_steps: 4         # steps of 0.4 m before the gear may change again: 4 = 1.6 m (old 2 = 0.8 m; the PID does not start a leg under ~1 m)
     v_min: 0.15              # [m/s] below this the robot does not start to move
     accel: 0.3               # [m/s2] for the speed toward the place of the moment
     kp: 0.8                  # [1/s] speed per metre behind
@@ -10,11 +13,31 @@
     odom_timeout: 0.5        # [s]
     drone_off_flight: 0.8    # [m] farther beside its flight than this: stand still
     robot_off_path: 0.5      # [m]
+    replan_off_path: true     # robot farther than robot_off_path beside its path: A* back onto its own path (2-10 m ahead), the only replan left on (2026-12-28)
+    replan_on_obstacle: false  # obstacle on the way / cable at an obstacle: false = only stop and wait (2026-12-28: a way around went far away, dangerous); true = look for a way around
+    replan_stuck_s: 0.0       # [s] told to drive but not moving this long (turn too sharp, stuck): new plan from where it is; 0 = off
+    astar_detour:            # way around for the robot alone (obstacle / beside its path / stuck), Hybrid A* tuned as the stuck recovery; the drone keeps its flight, the cable is not looked at
+      enable: true   # used only by replan_off_path now (obstacle and stuck replans are off)
+      wait: 1.5              # [s] blocked and standing, then planned (instead of obstacle_wait)
+      again: 1.0             # [s] planned again while it stays blocked (instead of obstacle_again)
+      goal_ahead: 2.0        # [m] of path past the blockage, nearest place it may rejoin
+      goal_reach: 10.0       # [m] of path past the blockage, farthest
+      max_cusps: 2           # more direction changes: plan refused
+      min_leg: 1.5           # [m] shortest leg between two direction changes
+      margin: 0.1            # [m] added to the body (1.2 x 0.7 m), as the recovery
+      time_limit_ms: 1500.0
+      goal_lateral: 0.25     # [m] how near the path it has to end (robot_off_path 0.5 stops it)
+      goal_longitudinal: 0.5 # [m]
+      goal_angle_deg: 30.0   # whole range: +-15 deg
+      cable_fallback: false  # no A* way: the old cable-aware detour (slow, failed 2026-12-28)
     hover_behind: 1.2        # [m] robot this far behind its place: the drone has to wait ...
     resume_behind: 0.4       # [m] ... until it is this near
     cable_min: 0.10          # [m] room beside the straight line as measured now; less: both stand still
     # what the map does not know (lidar points and objects)
     use_obstacles: true
+    check_under_flight: false  # "somebody under the way of the drone" (perception objects, not UNKNOWN); off for now
+    check_cable_obstacles: false  # cable to things: false = never looked at (no stop "obstacle at the cable" nor "cable is at an obstacle"), 2026-12-28
+    hover_only_for_obstacles: true  # the planner holds the drone ONLY while the robot stands before an obstacle ahead; false: also for every other stand reason and when the robot is hover_behind behind
     cloud_timeout: 1.0       # [s] without lidar the robot stands still
     obstacle_body: 0.25      # [m] room the body keeps; nearer on the way ahead: stop before it
     obstacle_cable: 0.25     # [m] the same for the cable, seen from above
