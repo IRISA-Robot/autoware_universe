@@ -120,6 +120,7 @@ class InspectionPlannerNode : public rclcpp::Node
     double from{0.0};    // [m] of this one already flown
     double begin{0.0};   // [m] of this one until the inspection begins
     bool new_flight{true};
+    double climb_s{-1.0};  // [m] where the climb from the pad ends; < 0: no climb in this one
     struct Piece  // of a tour: the part flown now and those joined to it already
     {
       size_t part;
@@ -699,6 +700,11 @@ private:
         t = cable::follow_flight(planner, lead, n + recorded.begin, start, goal, recorded.next);
         most = 2.0;  // the drone flies it anyway; body and cable keep their room, that is never given up
         RCLCPP_INFO(get_logger(), "%s: the flight of the file, %.2f m from the drone", piece.c_str(), distance(from, recorded.flight.front()));
+        if (t.steps.empty()) {  // 2026-12-29: from where the robot stood it could not follow the file
+          RCLCPP_WARN(get_logger(), "%s: the robot can not follow the flight of the file (%s), the way is calculated", piece.c_str(), t.why.c_str());
+          most = 1.5;
+          t = cable::make_transfer(transit, planner, from, inspection, start, goal);
+        }
       } else {
         if (!recorded.flight.empty() && skip <= 0.0) RCLCPP_WARN(get_logger(), "%s: the drone is not where its file begins, the way there is calculated", piece.c_str());
         t = cable::make_transfer(transit, planner, from, inspection, start, goal);
@@ -737,6 +743,7 @@ private:
         p.s.push_back(p.s.back() + distance(p.flight[i - 1], p.flight[i]));
       }
       p.begin = p.s[begin];
+      if (climb > 0) p.climb_s = p.s[std::min<size_t>(climb, p.s.size() - 1)];
     } catch (const std::exception & e) {
       p.problem = e.what();
     }
@@ -1381,7 +1388,16 @@ private:
     } else {
       const auto & legs = plan_->legs;
       const bool seen = fresh_drone();
-      const double off = seen ? follow_drone() : 0.0;
+      double off = seen ? follow_drone() : 0.0;
+      // Last gate of the take off: the drone says it is up (it inspects), although its position
+      // has not been seen at the top of the climb yet. The position logic above stays.
+      if (seen && plan_->climb_s > 0.0 && drone_s_ < plan_->climb_s && inspects()) {
+        RCLCPP_INFO(
+          get_logger(), "the drone says it is up (state %u) at %.2f m of %.2f m of the climb: the robot may go",
+          drone_state_, drone_s_, plan_->climb_s);
+        drone_s_ = plan_->climb_s;
+        off = follow_drone();
+      }
       enter_next_piece();
       const size_t kd = std::upper_bound(plan_->s.begin(), plan_->s.end(), drone_s_ + 0.02) - plan_->s.begin();
       double beside = 0.0;
