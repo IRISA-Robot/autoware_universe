@@ -218,6 +218,7 @@ public:
     pub_status_ = create_publisher<std_msgs::msg::String>("~/output/status", 1);
     factor_ = std::make_unique<planning_factor_interface::PlanningFactorInterface>(
       this, "inspection_planner");
+    pub_command_ = create_publisher<std_msgs::msg::String>("/follow/drone_last_command", latched);
     cli_drone_ = create_client<DroneCommand>("~/service/drone_command");
 
     sub_target_ = create_subscription<std_msgs::msg::String>(
@@ -236,17 +237,28 @@ public:
     sub_drone_ = create_subscription<geometry_msgs::msg::PoseStamped>(
       "~/input/drone_pose", 1, [this](const geometry_msgs::msg::PoseStamped::ConstSharedPtr m) {
         const auto & p = m->pose.position;
-        if (m->header.frame_id != "map" || !std::isfinite(p.x + p.y + p.z)) return;
+        if (m->header.frame_id != "map" || !std::isfinite(p.x + p.y + p.z) || not_in_map_) return;
         drone_ = cable::Drone{p.x, p.y, p.z, 0.3};
         if (distance(*drone_, drone_rest_) > 0.05) {
           drone_rest_ = *drone_;
           t_rest_ = now_s();
         }
+        // It flew on while its position was not known: it is farther along its flight now.
+        if (inspects() && now_s() - t_drone_ > 1.0) unseen_ = std::min(unseen_ + 0.35 * (now_s() - t_drone_), 10.0);
         t_drone_ = now_s();
       });
     sub_status_ = create_subscription<DroneStatus>(
       "~/input/drone_status", 1,
-      [this](const DroneStatus::ConstSharedPtr m) { drone_state_ = m->connected ? m->state : 0; });
+      [this](const DroneStatus::ConstSharedPtr m) {
+        drone_state_ = m->connected ? m->state : 0;
+        if (!m->connected) return;   // what it said last still counts
+        // ERROR_DRONE in udp_link/include/messages.hpp
+        const auto has = [&m](const uint16_t e) {
+          return std::find(m->errors.begin(), m->errors.end(), e) != m->errors.end();
+        };
+        cable_stuck_ = has(4);
+        not_in_map_ = has(1) || has(3);
+      });
     sub_mode_ = create_subscription<OperationModeState>(
       "~/input/operation_mode", latched, [this](const OperationModeState::ConstSharedPtr m) {
         auto_ = m->mode == OperationModeState::AUTONOMOUS && m->is_autoware_control_enabled;
@@ -1224,6 +1236,7 @@ private:
     leg_ = 0;
     robot_s_ = 0.0;
     drone_s_ = plan_->from;
+    unseen_ = 0.0;
     moving_ = false;
     if (on_tour() && plan_->pieces.empty()) plan_->pieces.push_back({part_, plan_->begin, plan_->s.back()});
     if (plan_->new_flight) part_from_ = 0.0;
@@ -1281,7 +1294,7 @@ private:
 
   // ---------------------------------------------------------------- following
   bool fresh_robot() const { return robot_ && now_s() - t_robot_ < odom_timeout_; }
-  bool fresh_drone() const { return drone_ && now_s() - t_drone_ < drone_timeout_; }
+  bool fresh_drone() const { return drone_ && !not_in_map_ && now_s() - t_drone_ < drone_timeout_; }
 
   /// Progress of the drone, never backward. Returns how far it is beside its flight.
   double follow_drone()
@@ -1292,7 +1305,7 @@ private:
     // the next part may go back the same way: not before this one is flown
     const double last = drone_s_ < part_end() - 0.3 ? part_end() - 1e-6 : 1e9;
     for (size_t i = 0; i + 1 < f.size(); ++i) {  // only near where it was: a flight passes places twice
-      if (plan_->s[i + 1] < drone_s_ - 0.5 || plan_->s[i] > drone_s_ + 1.0 || plan_->s[i] >= last) continue;
+      if (plan_->s[i + 1] < drone_s_ - 0.5 || plan_->s[i] > drone_s_ + 1.0 + unseen_ || plan_->s[i] >= last) continue;
       const double l = plan_->s[i + 1] - plan_->s[i];
       if (l < 1e-6) continue;  // the drone waits
       const double t = std::clamp(
@@ -1306,7 +1319,10 @@ private:
         s = plan_->s[i] + t * l;
       }
     }
-    if (best < drone_off_) drone_s_ = std::max(drone_s_, s);
+    if (best < drone_off_) {
+      drone_s_ = std::max(drone_s_, s);
+      unseen_ = 0.0;
+    }
     return best;
   }
 
@@ -1397,7 +1413,9 @@ private:
       if (!auto_) {
         why = "not in autonomous mode";
       } else if (!seen) {
-        why = "position of the drone is old";
+        why = not_in_map_ ? "position of the drone is not in the map" : "position of the drone is old";
+      } else if (cable_stuck_) {
+        why = CABLE_STUCK;     // only stand, until the drone says that it is free
       } else if (off > drone_off_) {
         why = "drone is beside its flight";
       } else if (leg_ < legs.size() && beside > robot_off_) {
@@ -1491,7 +1509,7 @@ private:
       if (hover_only_for_obstacles_) {
         hold_drone((obstacle_hold_ || no_next) && auto_, 0.0);
       } else {
-        hold_drone(no_next || (!why.empty() && why != "not in autonomous mode"), behind);
+        hold_drone(no_next || (!why.empty() && why != "not in autonomous mode" && why != CABLE_STUCK), behind);
       }
       // On the way to a target: from where it hovers now, instead of waiting for ever.
       constexpr uint16_t HOVER = 6;
@@ -1575,6 +1593,9 @@ private:
     }
     auto r = std::make_shared<DroneCommand::Request>();
     r->code = code;
+    std_msgs::msg::String told;      // for RViz and the voice, as gama_inspection/drone_codes.hpp
+    told.data = std::to_string(code) + (code == DroneCommand::Request::HOVER ? " HOVER" : " RESUME");
+    pub_command_->publish(told);
     cli_drone_->async_send_request(r);
     cli_drone_->prune_pending_requests();
   }
@@ -1702,7 +1723,11 @@ private:
   bool again_failed_{false};
   cable::Drone drone_rest_{};  // where it was when it last moved
   uint16_t drone_state_{0};
+  double unseen_{0.0};         // [m] it may have flown this much while its position was not known
+  bool cable_stuck_{false};    // the cable holds the drone back, it says
+  bool not_in_map_{false};     // it says that its position is not (yet) the one in the warehouse: never used
   /// flies a path: the main inspection (4) or an interruption of it (5, the real drone)
+  static constexpr char CABLE_STUCK[] = "cable of the drone is stuck";
   bool inspects() const { return drone_state_ == 4 || drone_state_ == 5; }
   std::string tour_;                // the last tour, also while another target is inspected
   std::vector<std::string> parts_;
@@ -1729,6 +1754,7 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_status_;
   std::unique_ptr<planning_factor_interface::PlanningFactorInterface> factor_;
   rclcpp::Client<DroneCommand>::SharedPtr cli_drone_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_command_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr sub_target_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr sub_odometry_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr sub_drone_;
