@@ -120,6 +120,12 @@ class InspectionPlannerNode : public rclcpp::Node
     double from{0.0};    // [m] of this one already flown
     double begin{0.0};   // [m] of this one until the inspection begins
     bool new_flight{true};
+    struct Piece  // of a tour: the part flown now and those joined to it already
+    {
+      size_t part;
+      double begin, end;  // [m] of this flight: where its inspection begins, where it ends
+    };
+    std::vector<Piece> pieces;
   };
 
 public:
@@ -139,6 +145,8 @@ public:
     get("resume_behind", resume_behind_);
     get("cable_min", cable_min_);
     use_obstacles_ = declare_parameter<bool>("use_obstacles", true);
+    flights_from_file_ = declare_parameter<bool>("flights_from_file", true);
+    parts_ahead_ = declare_parameter<int>("parts_ahead", 2);
     check_under_flight_ = declare_parameter<bool>("check_under_flight", false);
     check_cable_obstacles_ = declare_parameter<bool>("check_cable_obstacles", false);
     hover_only_for_obstacles_ = declare_parameter<bool>("hover_only_for_obstacles", true);
@@ -308,7 +316,7 @@ private:
   void make_maps()
   {
     if (all_lanes_.empty() || cloud_map_.empty()) return;
-    if (pending_.valid() || !target_.empty()) {
+    if (pending_.valid() || !target_.empty() || ahead_.valid() || !dropped_.empty()) {
       RCLCPP_WARN(get_logger(), "new map during an inspection: not used");
       return;
     }
@@ -409,6 +417,62 @@ private:
     return out;
   }
 
+  struct Recorded
+  {
+    std::vector<cable::Drone> flight;
+    size_t begin{0};  // first sample of the inspection
+    std::vector<cable::Drone> next;  // the first metres after it
+  };
+
+  /// The flight of a part of a tour with the way to it, as the drone has it too: TOUR.terbang, lines
+  /// "PART x y z v out inspects". Empty if there is none: then the way is calculated here.
+  Recorded load_recorded(const std::string & tour, const std::string & piece) const
+  {
+    Recorded r;
+    if (!flights_from_file_ || tour == piece) return r;
+    std::ifstream in(dir_ + "/" + tour + ".terbang");
+    bool inspects = false;
+    double after = 0.0;
+    for (std::string line; after < 20.0 && std::getline(in, line);) {
+      std::istringstream l(line);
+      std::string name, out;
+      cable::Drone d{};
+      int i = 0;
+      if (!(l >> name >> d.x >> d.y >> d.z >> d.v >> out >> i) || !(d.v > 0.0)) {
+        throw std::runtime_error("bad line in " + tour + ".terbang");
+      }
+      if (name != piece && r.flight.empty()) continue;
+      d.out = std::strtod(out.c_str(), nullptr);  // may be nan
+      if (name != piece) {
+        if (!r.next.empty()) after += distance(r.next.back(), d);
+        r.next.push_back(d);
+        continue;
+      }
+      if (i && !inspects) {
+        inspects = true;
+        r.begin = r.flight.size();
+      }
+      r.flight.push_back(d);
+    }
+    if (!r.flight.empty() && (!inspects || r.flight.size() < 2)) throw std::runtime_error("no inspection in " + tour + ".terbang");
+    return r;
+  }
+
+  /// Straight from the drone to the beginning of a recorded flight, if that is near and free.
+  bool lead_in(const cable::Drone & from, const cable::Drone & to, const cable::Grid3 & space, std::vector<cable::Drone> & out) const
+  {
+    const double d = distance(from, to);
+    if (d > 3.5) return false;
+    const int n = static_cast<int>(d / 0.25);
+    for (int i = 0; i < n; ++i) {
+      const double t = static_cast<double>(i) / n;
+      const cable::Drone q{from.x + t * (to.x - from.x), from.y + t * (to.y - from.y), from.z + t * (to.z - from.z), 0.3};
+      if (d > 0.5 && space.at(q.x, q.y, q.z) < 0.4) return false;
+      out.push_back(q);
+    }
+    return true;
+  }
+
   /// The flight from [m] on, never less than its last two samples.
   static std::vector<cable::Drone> without_beginning(const std::vector<cable::Drone> & f, const double from)
   {
@@ -449,7 +513,7 @@ private:
     double all = 0.0;
     const auto f = load_flight(plan_->piece);
     for (size_t i = 1; i < f.size(); ++i) all += distance(f[i - 1], f[i]);
-    part_skip_ = std::max({0.0, plan_->skip, all - (plan_->s.back() - drone_s_) - 0.5});
+    part_skip_ = std::max({0.0, plan_->skip, all - (part_end() - drone_s_) - 0.5});
   }
 
   /// At the end of a part: the next one. False: that was the last.
@@ -460,9 +524,120 @@ private:
     if (++part_ >= parts_.size()) return false;
     RCLCPP_INFO(get_logger(), "%s: part %zu of %zu, %s", tour_.c_str(), part_ + 1, parts_.size(), parts_[part_].c_str());
     plan_.reset();
+    drop_ahead();
     moving_ = held_ = false;
+    between_ = true;
     t_target_ = now_s();
     return true;
+  }
+
+  /// [m] of the flight where the part that is flown now ends.
+  double part_end() const { return plan_->pieces.empty() ? plan_->s.back() : plan_->pieces.front().end; }
+
+  // ---------------------------------------------------------------- the parts after this one, planned while it is flown
+  /// Parts of the tour that are still to come but not joined to the plan.
+  bool more_parts() const
+  {
+    return on_tour() && plan_ && !plan_->pieces.empty() && plan_->pieces.back().part + 1 < parts_.size();
+  }
+
+  /// Not waited for: the destructor of a future of std::async would stop everything until it is ready.
+  void drop_ahead()
+  {
+    if (ahead_.valid()) dropped_.push_back(std::move(ahead_));
+    ahead_ = {};
+    ahead_bad_ = false;
+  }
+
+  Pose end_of_path() const
+  {
+    if (plan_->legs.empty()) return *robot_;
+    const auto & q = plan_->legs.back().points.back();
+    return {q.x, q.y, q.yaw};
+  }
+
+  /// The drone flies the parts of a tour without a stop: the next ones are planned from where robot and drone
+  /// will be, and joined to the plan. Only with ways around by A*, which keep the rest of the plan as it is.
+  void plan_ahead()
+  {
+    constexpr auto NOW = std::chrono::seconds(0);
+    dropped_.erase(
+      std::remove_if(
+        dropped_.begin(), dropped_.end(),
+        [&](const std::future<Plan> & f) { return f.wait_for(NOW) == std::future_status::ready; }),
+      dropped_.end());
+    if (!plan_ || pending_.valid()) return;  // a way around: it brings its own copy of the plan
+    if (ahead_.valid()) {
+      if (ahead_.wait_for(NOW) != std::future_status::ready) return;
+      const auto p = ahead_.get();
+      const auto e = end_of_path();
+      if (!more_parts() || std::hypot(e.x - ahead_from_.x, e.y - ahead_from_.y) > 0.1 ||
+          std::abs(std::remainder(e.yaw - ahead_from_.yaw, 2.0 * M_PI)) > 0.1) {
+        return;  // the path ends elsewhere since: again
+      }
+      if (p.problem.empty()) {
+        join(p);
+      } else {
+        ahead_bad_ = true;  // then from where they really are, at the end of this part
+        RCLCPP_WARN(get_logger(), "%s: not planned ahead: %s", p.piece.c_str(), p.problem.c_str());
+      }
+      return;
+    }
+    if (
+      ahead_bad_ || !more_parts() || !dropped_.empty() || !fresh_robot() || !astar_.use || astar_.cable_fallback ||
+      static_cast<int>(plan_->pieces.size()) > parts_ahead_) {
+      return;
+    }
+    ahead_from_ = end_of_path();
+    t_ahead_ = now_s();
+    ahead_ = std::async(
+      std::launch::async, [this, n = target_, q = parts_[plan_->pieces.back().part + 1], r = ahead_from_,
+                           d = plan_->flight.back()] { return make_plan(n, q, 0.0, r, d, floor_, space_); });
+  }
+
+  void join(const Plan & p)
+  {
+    auto & a = *plan_;
+    const int k = static_cast<int>(a.flight.size());
+    const double s = a.s.back();
+    a.flight.insert(a.flight.end(), p.flight.begin(), p.flight.end());
+    for (const double v : p.s) a.s.push_back(s + v);
+    a.pieces.push_back({a.pieces.back().part + 1, s + p.begin, a.s.back()});
+    for (size_t i = 0; i < p.legs.size(); ++i) {
+      auto l = p.legs[i];
+      for (auto & q : l.points) q.k += k;
+      // the same gear and still on it: no stop between the two
+      if (i == 0 && leg_ < a.legs.size() && a.legs.back().gear == l.gear) {
+        auto & to = a.legs.back().points;
+        const double s0 = to.back().s;
+        for (size_t j = 1; j < l.points.size(); ++j) {
+          l.points[j].s += s0;
+          to.push_back(l.points[j]);
+        }
+      } else {
+        a.legs.push_back(std::move(l));
+      }
+    }
+    RCLCPP_INFO(
+      get_logger(), "%s: %s planned ahead in %.1f s, %.1f m before the drone gets there", target_.c_str(),
+      p.piece.c_str(), now_s() - t_ahead_, s - drone_s_);
+    publish_paths(false);
+  }
+
+  /// The drone has come to the end of a part and flies on with the next one.
+  void enter_next_piece()
+  {
+    auto & p = *plan_;
+    if (p.pieces.size() < 2 || !auto_ || held_ || drone_s_ < p.pieces.front().end - 0.3) return;
+    part_from_ = p.pieces.front().end;
+    p.pieces.erase(p.pieces.begin());
+    part_ = p.pieces.front().part;
+    part_skip_ = 0.0;
+    p.piece = parts_[part_];
+    p.skip = 0.0;
+    p.begin = p.pieces.front().begin;
+    RCLCPP_INFO(get_logger(), "%s: part %zu of %zu, %s, without a stop", tour_.c_str(), part_ + 1, parts_.size(), p.piece.c_str());
+    publish_paths(true);
   }
 
   static double distance(const cable::Drone & a, const cable::Drone & b)
@@ -502,11 +677,31 @@ private:
       std::ifstream in(dir_ + "/" + piece + ".akhir");
       for (double v = 0.0; in >> v;) goal.push_back(v);
       const std::vector<double> start{robot.x, robot.y, robot.yaw};
-      auto t = cable::make_transfer(transit, planner, from, inspection, start, goal);
+      cable::Transfer t;
+      const auto recorded = load_recorded(target, piece);
+      double most = 1.5;  // [m] the robot may lag more than it likes (pilar7 to balok4_belakang needs 1.1: the drone passes pilar4, where the robot has no room)
+      std::vector<cable::Drone> lead;
+      if (!recorded.flight.empty() && skip <= 0.0 && lead_in(from, recorded.flight.front(), space, lead)) {
+        const size_t n = lead.size();
+        lead.insert(lead.end(), recorded.flight.begin(), recorded.flight.end());
+        t = cable::follow_flight(planner, lead, n + recorded.begin, start, goal, recorded.next);
+        most = 2.0;  // the drone flies it anyway; body and cable keep their room, that is never given up
+        RCLCPP_INFO(get_logger(), "%s: the flight of the file, %.2f m from the drone", piece.c_str(), distance(from, recorded.flight.front()));
+      } else {
+        if (!recorded.flight.empty() && skip <= 0.0) RCLCPP_WARN(get_logger(), "%s: the drone is not where its file begins, the way there is calculated", piece.c_str());
+        t = cable::make_transfer(transit, planner, from, inspection, start, goal);
+      }
       if (inspection.size() < whole.size() && (t.steps.empty() || t.bad > 1.0)) {
         RCLCPP_WARN(get_logger(), "%s: can not go on in the middle, this part again from its beginning", piece.c_str());
         p.skip = 0.0;
         t = cable::make_transfer(transit, planner, from, whole, start, goal);
+      }
+      if (most < 2.0 && !t.steps.empty() && !recorded.next.empty()) {  // the same, but ending where the next part can begin
+        auto u = cable::follow_flight(planner, t.flight, t.begin, start, goal, recorded.next);
+        if (!u.steps.empty() && u.bad <= 1.0) {
+          u.way = t.way;
+          t = std::move(u);
+        }
       }
       if (t.steps.empty()) {
         RCLCPP_ERROR(
@@ -515,7 +710,7 @@ private:
           planner.cable(robot.x, robot.y, robot.yaw, from));
         throw std::runtime_error(t.why);
       }
-      if (t.bad > 1.0) throw std::runtime_error("the robot can not follow all of the inspection from here");
+      if (t.bad > most) throw std::runtime_error("the robot can not follow all of the inspection from here");
       begin = p.flight.size() + t.begin;
       for (auto & e : t.steps) {
         if (e.k >= 0) e.k += climb;
@@ -944,6 +1139,8 @@ private:
       RCLCPP_INFO(get_logger(), "inspection off");
       stray_ = !target_.empty() && !done_;  // the robot does not follow any more: the drone must not go on
       plan_.reset();
+      drop_ahead();
+      between_ = false;
       pending_ = {};
       target_.clear();
       failed_.clear();
@@ -964,8 +1161,9 @@ private:
     }
     // From here on the robot stands and the drone waits: the plan starts where they are.
     failed_.clear();
-    again_failed_ = false;
+    again_failed_ = between_ = false;
     plan_.reset();
+    drop_ahead();
     target_ = name;
     begin_tour(name);
     t_target_ = now_s();
@@ -1027,11 +1225,17 @@ private:
     robot_s_ = 0.0;
     drone_s_ = plan_->from;
     moving_ = false;
+    if (on_tour() && plan_->pieces.empty()) plan_->pieces.push_back({part_, plan_->begin, plan_->s.back()});
+    if (plan_->new_flight) part_from_ = 0.0;
     t_progress_ = now_s();
     RCLCPP_INFO(
       get_logger(), "%s: %.1f m of flight, %zu legs, planned in %.1f s", target_.c_str(),
       plan_->s.back(), plan_->legs.size(), now_s() - t_plan_);
     publish_paths(plan_->new_flight);
+    // It was held for this plan only (the next part could not be planned ahead): nobody else lets it go.
+    constexpr uint16_t HOVER = 6;
+    if (between_ && plan_->new_flight && drone_state_ == HOVER) command(DroneCommand::Request::RESUME);
+    between_ = false;
   }
 
   void publish_paths(const bool flight)
@@ -1052,9 +1256,17 @@ private:
     f.header.frame_id = "map";
     f.header.stamp = stamp;
     double t = 0.0;
-    for (size_t i = 0; i < plan_->flight.size(); ++i) {
+    size_t first = 0;  // of a tour: the part that is flown now, the next one when the drone gets there
+    size_t last = plan_->flight.size();
+    if (!plan_->pieces.empty()) {
+      const auto & s = plan_->s;
+      last = std::upper_bound(s.begin(), s.end(), plan_->pieces.front().end - 1e-6) - s.begin() + 1;
+      last = std::min(last, s.size());
+      if (part_from_ > 0.0) first = std::lower_bound(s.begin(), s.end(), part_from_ - 1e-6) - s.begin();
+    }
+    for (size_t i = first; i < last; ++i) {
       const auto & d = plan_->flight[i];
-      if (i) t += (plan_->s[i] - plan_->s[i - 1]) / d.v;
+      if (i > first) t += (plan_->s[i] - plan_->s[i - 1]) / d.v;
       f.poses.push_back(pose(d.x, d.y, d.z, std::isnan(d.out) ? 0.0 : d.out));
       f.poses.back().header.stamp = rclcpp::Time(stamp) + rclcpp::Duration::from_seconds(t);  // when it is there
     }
@@ -1077,8 +1289,10 @@ private:
     const auto & f = plan_->flight;
     double best = 1e9;
     double s = drone_s_;
+    // the next part may go back the same way: not before this one is flown
+    const double last = drone_s_ < part_end() - 0.3 ? part_end() - 1e-6 : 1e9;
     for (size_t i = 0; i + 1 < f.size(); ++i) {  // only near where it was: a flight passes places twice
-      if (plan_->s[i + 1] < drone_s_ - 0.5 || plan_->s[i] > drone_s_ + 1.0) continue;
+      if (plan_->s[i + 1] < drone_s_ - 0.5 || plan_->s[i] > drone_s_ + 1.0 || plan_->s[i] >= last) continue;
       const double l = plan_->s[i + 1] - plan_->s[i];
       if (l < 1e-6) continue;  // the drone waits
       const double t = std::clamp(
@@ -1125,10 +1339,12 @@ private:
       remember_tour();
       again_ = false;
       plan_.reset();
+      drop_ahead();
       set_active(true);
     }
     finish_planning();
     begin_planning();
+    plan_ahead();
     if (stray_) hold_stray();
     if (done_) {
       std::remove(marker_.c_str());
@@ -1150,6 +1366,7 @@ private:
       const auto & legs = plan_->legs;
       const bool seen = fresh_drone();
       const double off = seen ? follow_drone() : 0.0;
+      enter_next_piece();
       const size_t kd = std::upper_bound(plan_->s.begin(), plan_->s.end(), drone_s_ + 0.02) - plan_->s.begin();
       double beside = 0.0;
       if (leg_ < legs.size()) {
@@ -1255,7 +1472,8 @@ private:
         if (moving_) speed = std::clamp(kp_ * gap, v_min_, v_max_);
       }
       done_ = leg_ == legs.size() && drone_s_ > plan_->s.back() - 0.3;
-      end_of_part = done_ && on_tour() && part_ + 1 < parts_.size();
+      end_of_part = done_ && more_parts() && !ahead_.valid();
+      if (done_ && more_parts()) done_ = false;
       if (end_of_part) done_ = false;
       if (done_ && on_tour()) next_part();  // all of it: the next time from the beginning
       // hover_only_for_obstacles: the drone is held only while the robot stands before an
@@ -1266,10 +1484,14 @@ private:
       } else if (!blocked && !detour_) {
         obstacle_hold_ = false;
       }
+      // Never the rule: the drone is at the end of a part and the robot has no path for the next one yet.
+      const bool no_next = more_parts() && plan_->pieces.size() == 1 &&
+                           drone_s_ > plan_->s.back() - (ahead_.valid() ? 1.0 : 0.3);
+      if (no_next && !held_) RCLCPP_WARN(get_logger(), "no path for the next part yet, the drone has to wait");
       if (hover_only_for_obstacles_) {
-        hold_drone(obstacle_hold_ && auto_, 0.0);
+        hold_drone((obstacle_hold_ || no_next) && auto_, 0.0);
       } else {
-        hold_drone(!why.empty() && why != "not in autonomous mode", behind);
+        hold_drone(no_next || (!why.empty() && why != "not in autonomous mode"), behind);
       }
       // On the way to a target: from where it hovers now, instead of waiting for ever.
       constexpr uint16_t HOVER = 6;
@@ -1300,7 +1522,7 @@ private:
       "\"part\": \"%s\", \"part_n\": %zu, \"parts\": %zu, \"begin\": %.2f}",
       target_.empty() ? "IDLE" : !failed_.empty() ? "FAILED" : !plan_ ? "PLANNING" : done_ ? "DONE" : "FOLLOW",
       target_.c_str(), why.c_str(), plan_ ? plan_->offset + drone_s_ : 0.0,
-      plan_ ? plan_->offset + plan_->s.back() : 0.0, leg_,
+      plan_ ? plan_->offset + part_end() : 0.0, leg_,
       plan_ ? plan_->legs.size() : 0, behind, cable, speed, held_ ? "true" : "false",
       on_tour() ? parts_[part_].c_str() : "", on_tour() ? part_ + 1 : 0, on_tour() ? parts_.size() : 0,
       plan_ ? plan_->offset + plan_->begin : -1.0);
@@ -1486,6 +1708,14 @@ private:
   std::vector<std::string> parts_;
   size_t part_{0};
   double part_skip_{0.0};
+  bool flights_from_file_{true};     // TOUR.terbang
+  int parts_ahead_{2};               // parts of a tour planned while another one is flown
+  std::future<Plan> ahead_;          // the part after the last one of the plan
+  std::vector<std::future<Plan>> dropped_;
+  Pose ahead_from_{};                // where the robot begins it
+  double t_ahead_{0.0}, part_from_{0.0};  // [m] of the flight where the part flown now begins
+  bool ahead_bad_{false};
+  bool between_{false};              // the drone hovers only because the next part had to be planned
   bool auto_{false}, active_{false}, moving_{false}, held_{false}, done_{false};
 
   std::string target_, failed_;

@@ -39,4 +39,20 @@ inline Transfer make_transfer(const Transit & transit, Planner & planner, const 
   }
   return best;
 }
+
+/// The same for a flight that is fixed, transit and inspection: only the path of the robot is searched.
+/// next: how the flight goes on after it. The robot then ends where it can follow that too; its path is cut at the end of flight.
+inline Transfer follow_flight(Planner planner, std::vector<Drone> flight, const size_t begin, const std::vector<double> & start, const std::vector<double> & goal = {}, const std::vector<Drone> & next = {})
+{
+  const int own = flight.size(); const auto all = flight; if (goal.empty()) flight.insert(flight.end(), next.begin(), next.end());
+  Transfer best; best.flight = all; best.begin = begin; best.why = "no path of the robot for this flight"; const double room = planner.body_min();
+  for (const double least : {room, .1, .04}) {
+    if (least > room) continue;
+    planner.body_min(least);
+    try { auto s = planner.plan(flight, start, goal); const double bad = planner.faults(s, flight, goal); if (bad < best.bad) { best.bad = bad; best.steps = std::move(s); } } catch (const std::runtime_error & e) { if (best.steps.empty()) best.why = e.what(); }
+    if (best.bad <= 0) break;
+  }
+  while (best.steps.size() > 2 && best.steps.back().k >= own) best.steps.pop_back();
+  return best;
+}
 }  // namespace cable

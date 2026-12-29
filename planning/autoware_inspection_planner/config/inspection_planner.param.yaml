@@ -1,10 +1,12 @@
 /**:
   ros__parameters:
     data_dir: ""             # lantai.bin (floor inside the polygon), ruang.bin (space), TARGET.txt (flights)
-    v_max: 0.5               # [m/s]
+    v_max: 1.0               # [m/s] the drone flies 0.3; in a bend the robot goes the longer way round, with 0.5 it fell 2 m behind (cable 0.14 m from pilar6)
     min_turn_radius: 1.3     # [m] tightest turn of the plans, at the rear axle. 1.0 = the old built-in value (4WS). Front steering only: wheelbase 0.815 / tan(0.6 rad) = 1.19 m, + margin
     w_gear_low: 40.0         # cost of a gear change in the second search (when the first lags / ends elsewhere). 2 = old: K-turns almost free; 40 (= w_gear): no cheap second search
     min_leg_steps: 4         # steps of 0.4 m before the gear may change again: 4 = 1.6 m (old 2 = 0.8 m; the PID does not start a leg under ~1 m)
+    flights_from_file: true  # ways between the parts of a tour from TOUR.terbang in data_dir, the same flight the drone has; false or no such file: calculated here
+    parts_ahead: 2           # parts of a tour planned while another one is flown: the drone never has to hover between two parts. 0 = old: it hovers while the next one is planned
     v_min: 0.15              # [m/s] below this the robot does not start to move
     accel: 0.3               # [m/s2] for the speed toward the place of the moment
     kp: 0.8                  # [1/s] speed per metre behind
@@ -43,6 +45,6 @@
     obstacle_cable: 0.25     # [m] the same for the cable, seen from above
     obstacle_stop: 0.8       # [m] stop this much before the place where it would get too near (0.4 -> 0.8 2026-12-28: stop farther away)
     obstacle_body_rear: 1.43 # [m] base_link to the rear of the body with the rear extension, for the obstacle stop only (= self_crop min_x, AEB rear_overhang); plans keep 0.3
-    obstacle_look: 3.0       # [m] of way looked at
+    obstacle_look: 4.0       # [m] of way looked at: from 1 m/s it needs 1.7 m to stop, and obstacle_stop before the thing
     obstacle_wait: 4.0       # [s] then a way around is planned, and again after every `obstacle_again`
     obstacle_again: 6.0      # [s]

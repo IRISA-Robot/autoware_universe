@@ -46,11 +46,11 @@ struct Param
   double drum_back = .3, drum_z = 1.55;                    // where the cable leaves
   double body_min = .15, body_like = .5;                   // body to the edge of the area; the area itself keeps away from things and from low flights
   double cable_never = .15;                                // [m] nearer than this: not allowed at all, rather no plan
-  double cable_min = .2, cable_like = .5, cable_end = .4;  // room beside the cable; not asked for next to its two ends
+  double cable_min = .35, cable_like = .6, cable_end = .4;  // room beside the cable: below cable_min only if there is no other way; not asked for next to its two ends
   double slack = 1.5;                                      // [m] more cable out than the straight line needs: it hangs down
   double drone_min = .9, dist_like = 1.3;                  // [m] drone to body: never nearer; to the middle of the body: liked at most
   double step = .4, turn = .4, speed = .5;                 // [m], [rad] per step at full lock (radius 1.0 m), [m/s]
-  double w_reverse = 1., w_gear = 40., w_gear_low = 2., w_steer = .15, w_body = 3., w_cable = 1., w_dist = 2.5, w_sag = 1.5, w_blocked = 40., w_side = 1.5, w_lane = 5., side_slack = .6;  // [rad] free to either side
+  double w_reverse = 1., w_gear = 40., w_gear_low = 2., w_steer = .15, w_body = 3., w_cable = 2., w_dist = 2.5, w_sag = 1.5, w_blocked = 40., w_side = 1.5, w_lane = 5., side_slack = .6;  // [rad] free to either side
   int min_leg = 2;                                         // steps before the gear may change again: the wheels do not start for less than 0.5 m
   double beam = 100., reach = 7.5, cell = .2; int headings = 24;
 };
@@ -124,7 +124,7 @@ public:
     else for (int i = 0; i < nx_; ++i) for (int j = 0; j < ny_; ++j) for (int h = 0; h < p_.headings; ++h) {
       Node n{float(x0_ + (i + .5) * p_.cell), float(y0_ + (j + .5) * p_.cell), float((h + .5) * 2 * M_PI / p_.headings - M_PI), -1, 0, 1}; double c = 0;
       const double r = body(n.x, n.y, n.a); if (r < p_.body_min + .05 || !near(n, D[0], c, p_.drone_min)) continue; const double l = look(n, D, 0, 0);
-      if (l < p_.cable_min + .05) continue;
+      if (l < .25) continue;
       c += 4 * (p_.w_cable * std::max(0., p_.cable_like - l) + p_.w_body * std::max(0., p_.body_like - r)); for (int g : {1, -1}) { n.g = g; put(n, c, now); } }
     if (now.empty()) throw std::runtime_error("no place to stand at the beginning");
     wipe(); double begin = p_.cable_never, beside = p_.drone_min;      // where it stands already the cable or the drone may be nearer than that: then it may leave, for the first samples

@@ -5,7 +5,7 @@
 
 namespace cable
 {
-struct TransitParam { double z_min = 2.2, z_max = 3.6, z_like = 2.8, clear_min = .45, clear_like = 1.1, floor_like = .9, cell = .2, speed = .4, spacing = .25, w_off_floor = 3, z_over = 2.6, z_min_strict = 1.7, w_lane = 3.75; };      // z_min_strict: to pass below a beam, beside the robot then
+struct TransitParam { double z_min = 2.2, z_max = 3.6, z_like = 2.8, clear_min = .45, clear_like = 1.1, floor_like = .9, cell = .2, speed = .3, spacing = .25, w_off_floor = 3, z_over = 2.6, z_min_strict = 1.7, w_lane = 3.75; };      // z_min_strict: to pass below a beam, beside the robot then
 
 class Transit
 {
