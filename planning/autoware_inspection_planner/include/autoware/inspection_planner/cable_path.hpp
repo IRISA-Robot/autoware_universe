@@ -48,9 +48,10 @@ struct Param
   double cable_never = .15;                                // [m] nearer than this: not allowed at all, rather no plan
   double cable_min = .35, cable_like = .6, cable_end = .4;  // room beside the cable: below cable_min only if there is no other way; not asked for next to its two ends
   double slack = 1.5;                                      // [m] more cable out than the straight line needs: it hangs down
+  double over_z = 2.4;                                     // [m] a drone higher than this may pass over the robot that stands where it took off
   double drone_min = .9, dist_like = 1.3;                  // [m] drone to body: never nearer; to the middle of the body: liked at most
   double step = .4, turn = .4, speed = .5;                 // [m], [rad] per step at full lock (radius 1.0 m), [m/s]
-  double w_reverse = 1., w_gear = 40., w_gear_low = 2., w_steer = .15, w_body = 3., w_cable = 2., w_dist = 2.5, w_sag = 1.5, w_blocked = 40., w_side = 1.5, w_lane = 5., side_slack = .6;  // [rad] free to either side
+  double w_reverse = 1., w_gear = 40., w_gear_low = 2., w_steer = .15, w_body = 3., w_cable = 2., w_dist = 2.5, w_sag = 1.5, w_blocked = 40., w_side = 1.5, w_behind = 6., w_lane = 5., side_slack = .6;  // [rad] free to either side
   int min_leg = 2;                                         // steps before the gear may change again: the wheels do not start for less than 0.5 m
   double beam = 100., reach = 7.5, cell = .2; int headings = 24;
 };
@@ -59,6 +60,27 @@ class Planner
 {
 public:
   Planner(const Grid2 & floor, const Grid3 & space, const Param & p, const Lanes * lanes = nullptr) : f_(floor), s_(space), p_(p), lanes_(lanes) {}
+
+  // The small area of the target (target_area.hpp, [m] to its edge, negative outside): the body stays inside it from `late` metres
+  // after the inspection began; on the last `approach` metres before that it costs something to be outside. nullptr: none
+  const Grid2 * keep = nullptr;
+  double late = 0, approach = 3, w_outside = 1;
+  /// Where the inspection begins in the flight that is planned next.
+  void inspection(const std::vector<Drone> & D, size_t begin)
+  {
+    if (D.empty()) return;
+    const auto far = [&D](size_t a, size_t b) { return std::hypot(D[a].x - D[b].x, D[a].y - D[b].y, D[a].z - D[b].z); };
+    soft_ = hard_ = std::min(begin, D.size() - 1);
+    for (double l = 0; soft_ > 0 && (l += far(soft_ - 1, soft_)) < approach; ) --soft_;
+    for (double l = 0; hard_ + 1 < D.size() && (l += far(hard_, hard_ + 1)) < late; ) ++hard_;
+  }
+  /// [m] of the body inside the small area, negative: outside.
+  static double inside(const Grid2 & g, const Param & p, double x, double y, double a)
+  {
+    const double c = std::cos(a), s = std::sin(a), l = (p.front + p.rear) / 8, r = std::hypot(l, p.half); double m = 9;
+    for (int i = 0; i < 4; ++i) { const double u = -p.rear + l * (2 * i + 1), v = x + u * c, w = y + u * s; const bool out = v < g.x0 || w < g.y0 || v >= g.x0 + g.nx * g.res || w >= g.y0 + g.ny * g.res; m = std::min(m, out ? -3. : double(g.at(v, w))); }
+    return m - r;
+  }
 
   const std::atomic<bool> * stop = nullptr;      // true: no longer needed, plan() throws
   double body_min() const { return p_.body_min; }
@@ -90,6 +112,21 @@ public:
   /// start: any pose if empty, else {x, y, yaw}; goal: where it should end, as near as it gets, empty: anywhere; {x, y, yaw, 1}: with this heading, not the other way round
   /// Turning round costs a lot, reversing nothing. Only when that gives no path, or one that lags or ends elsewhere, gears are cheap.
   std::vector<Step> plan(const std::vector<Drone> & D, const std::vector<double> & start = {}, const std::vector<double> & goal = {})
+  {
+    std::vector<Step> a; double bad = 1e9; std::string why; below_ = 0;
+    try { a = plan_gears(D, start, goal); bad = faults(a, D, goal); if (bad <= 0) return a; } catch (const std::runtime_error & e) { why = e.what(); }
+    // Following behind after the take-off is only liked. No good way so (often a dead end far ahead): search wider, then like it less, at last not at all.
+    const double w = p_.w_behind, beam = p_.beam;
+    for (const auto & [like, wide] : {std::pair{1., 2.}, {.5, 1.}, {.5, 2.}, {.25, 1.}, {0., 1.}}) {
+      if (!below_ || bad <= 1. || w <= 0 || (stop && *stop)) break;
+      p_.w_behind = like * w; p_.beam = wide * beam;
+      try { auto b = plan_gears(D, start, goal); if (const double c = faults(b, D, goal); a.empty() || c < bad - .05) { a = std::move(b); bad = c; } } catch (const std::runtime_error &) {}
+    }
+    p_.w_behind = w; p_.beam = beam;
+    if (a.empty()) throw std::runtime_error(why);
+    return a;
+  }
+  std::vector<Step> plan_gears(const std::vector<Drone> & D, const std::vector<double> & start, const std::vector<double> & goal)
   {
     const double w = p_.w_gear; std::vector<Step> a; double bad = 1e9;
     try { a = search(D, start, goal); bad = faults(a, D, goal); if (bad <= 0) return a; } catch (const std::runtime_error &) { if (w <= p_.w_gear_low) throw; }
@@ -123,20 +160,32 @@ public:
     if (start.size() == 3) for (int g : {1, -1}) put({float(start[0]), float(start[1]), float(start[2]), -1, 0, int8_t(g)}, 0, now);
     else for (int i = 0; i < nx_; ++i) for (int j = 0; j < ny_; ++j) for (int h = 0; h < p_.headings; ++h) {
       Node n{float(x0_ + (i + .5) * p_.cell), float(y0_ + (j + .5) * p_.cell), float((h + .5) * 2 * M_PI / p_.headings - M_PI), -1, 0, 1}; double c = 0;
-      const double r = body(n.x, n.y, n.a); if (r < p_.body_min + .05 || !near(n, D[0], c, p_.drone_min)) continue; const double l = look(n, D, 0, 0);
+      const double r = body(n.x, n.y, n.a); if (keep && hard_ == 0 && inside(*keep, p_, n.x, n.y, n.a) < 0) continue; if (r < p_.body_min + .05 || !near(n, D[0], c, p_.drone_min)) continue; const double l = look(n, D, 0, 0);
       if (l < .25) continue;
       c += 4 * (p_.w_cable * std::max(0., p_.cable_like - l) + p_.w_body * std::max(0., p_.body_like - r)); for (int g : {1, -1}) { n.g = g; put(n, c, now); } }
     if (now.empty()) throw std::runtime_error("no place to stand at the beginning");
     wipe(); double begin = p_.cable_never, beside = p_.drone_min;      // where it stands already the cable or the drone may be nearer than that: then it may leave, for the first samples
     if (start.size() == 3) { const Node & n = pool_[now[0].n]; for (size_t i = 0; i < std::min<size_t>(D.size(), 6); ++i) if (!D[i].over) beside = std::min(beside, gap(n, D[i]) - .02); begin = std::max(.03, std::min(begin, std::min(look(n, D, 0, 0), D.size() > 1 ? look(n, D, 1, 1) : 9.) - .02)); line_[1].assign(line_[1].size(), -1.F); }
+    // It took off from the robot and flies away over it: the robot may stand still below until it has passed, instead of driving out of its way.
+    size_t below = 0;
+    if (start.size() == 3) for (const Node & n = pool_[0]; below < D.size() && D[below].z > p_.over_z && gap(n, D[below]) < p_.drone_min; ) ++below;
+    below_ = below;
+    // ... and then it follows behind, along the line the drone has flown, for the first metres: beside it is as good for the cable, but a swerve for nothing.
+    const auto behind = [&](const Node & n, size_t k) {
+      if (!below || k >= std::min(hard_, below + 30)) return 0.;      // about 7.5 m
+      const double l = (p_.front - p_.rear) / 2, x = n.x + l * std::cos(n.a), y = n.y + l * std::sin(n.a); double m = 1.5;
+      for (size_t i = k > 16 ? k - 16 : 0; i <= k; ++i) m = std::min(m, std::hypot(D[i].x - x, D[i].y - y));
+      return p_.w_behind * std::max(0., m - .1); };
+    const auto waits = [&](const Node & n, size_t k) { return k <= below && below > 0 && std::hypot(n.x - start[0], n.y - start[1]) < 1e-3; };
     for (size_t k = 0; k + 1 < D.size(); ++k) {
       if (stop && *stop) throw std::runtime_error("not needed");
       const double ds = std::sqrt(std::pow(D[k + 1].x - D[k].x, 2) + std::pow(D[k + 1].y - D[k].y, 2) + std::pow(D[k + 1].z - D[k].z, 2));
       const int steps = std::max(1, int(p_.speed * ds / D[k].v / p_.step + .3)); next.clear(); if (k) { std::swap(line_[0], line_[1]); std::swap(sag_[0], sag_[1]); } else line_[0].assign(line_[0].size(), -1.F); line_[1].assign(line_[1].size(), -1.F); sag_[1].assign(sag_[1].size(), -1.F);
       float best = 1e9; for (const auto & c : now) best = std::min(best, c.c);
       const auto place = [&](Node n, double c) {       // cost of being there while the drone goes from k to k + 1
-        double e = 0; const double least = k < 5 ? beside : p_.drone_min; if (!near(n, D[k], e, least) || !near(n, D[k + 1], e, least)) return false;
-        const double r = std::min(look(n, D, k, 0), look(n, D, k + 1, 1)); if (r < (k < 5 ? begin : p_.cable_never)) return false; c += e + (r < p_.cable_min ? p_.w_blocked : p_.w_cable * std::max(0., p_.cable_like - r)) + p_.w_sag * hang(n, D, k + 1); n.k = k + 1; return put(n, c, next); };
+        double e = 0; const double least = waits(n, k) ? -1. : k < 5 ? beside : p_.drone_min; if (!near(n, D[k], e, least) || !near(n, D[k + 1], e, least)) return false;
+        if (keep && k + 1 >= soft_) { const double o = inside(*keep, p_, n.x, n.y, n.a); if (o < 0) { if (k + 1 >= hard_) return false; e += w_outside * std::min(-o, 3.); } }
+        const double r = std::min(look(n, D, k, 0), look(n, D, k + 1, 1)); if (r < (k < 5 ? begin : p_.cable_never)) return false; c += e + behind(n, k) + (r < p_.cable_min ? p_.w_blocked : p_.w_cable * std::max(0., p_.cable_like - r)) + p_.w_sag * hang(n, D, k + 1); n.k = k + 1; return put(n, c, next); };
       for (const auto & c : now) { if (c.c > best + p_.beam) continue; Node n = pool_[c.n]; n.from = c.n; place(n, c.c); }
       size_t a = 0;
       for (int s = 0; s < steps; ++s) {
@@ -199,6 +248,6 @@ private:
     if (!std::isnan(d.out)) c += p_.w_side * std::pow(std::max(0., std::abs(std::remainder(std::atan2(-dy, -dx) - d.out, 2 * M_PI)) - p_.side_slack), 2) / 2;
     c += p_.w_dist * std::pow(std::max(0., std::hypot(u - (p_.front - p_.rear) / 2, v) - p_.dist_like), 2) / 2; return true;
   }
-  const Grid2 & f_; const Grid3 & s_; Param p_; const Lanes * lanes_; double x0_{}, y0_{}; int nx_{}, ny_{}; std::vector<Node> pool_; std::vector<float> line_[2], sag_[2];
+  const Grid2 & f_; const Grid3 & s_; Param p_; const Lanes * lanes_; double x0_{}, y0_{}; int nx_{}, ny_{}; std::vector<Node> pool_; std::vector<float> line_[2], sag_[2]; size_t soft_ = 0, hard_ = 0, below_ = 0;
 };
 }  // namespace cable

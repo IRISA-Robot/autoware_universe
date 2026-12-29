@@ -25,6 +25,7 @@
     <remap from="~/output/active" to="/planning/inspection/active"/>
     <remap from="~/output/flight" to="/inspection/flight"/>
     <remap from="~/output/path" to="/inspection/path"/>
+    <remap from="~/output/target_area" to="/inspection/target_area"/>
     <remap from="~/output/status" to="/inspection/planner_status"/>
   </node>
 </launch>
