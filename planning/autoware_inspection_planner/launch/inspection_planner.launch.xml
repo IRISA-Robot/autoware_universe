@@ -20,6 +20,7 @@
     <remap from="~/input/pointcloud" to="/perception/obstacle_segmentation/pointcloud"/>
     <remap from="~/input/objects" to="/perception/object_recognition/objects"/>
     <remap from="~/service/drone_command" to="/follow/drone_command"/>
+    <remap from="~/service/replan" to="/inspection/planner_replan"/>
     <remap from="~/output/trajectory" to="/planning/inspection/trajectory"/>
     <remap from="~/output/active" to="/planning/inspection/active"/>
     <remap from="~/output/flight" to="/inspection/flight"/>

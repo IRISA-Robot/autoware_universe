@@ -46,5 +46,6 @@
     obstacle_stop: 0.8       # [m] stop this much before the place where it would get too near (0.4 -> 0.8 2026-12-28: stop farther away)
     obstacle_body_rear: 1.22 # [m] base_link to the rear of the body with the rear extension (1.43 -> 1.22 2026-12-29), for the obstacle stop only (= self_crop min_x, AEB rear_overhang); plans keep 0.3
     obstacle_look: 4.0       # [m] of way looked at: from 1 m/s it needs 1.7 m to stop, and obstacle_stop before the thing
+    follow_again_s: 3.0      # [s] the drone beside its flight on a way of its own (state 4/5/7, before the plan begins): planned again from where it is, it flies on; 0 = off (2026-12-29)
     obstacle_wait: 4.0       # [s] then a way around is planned, and again after every `obstacle_again`
     obstacle_again: 6.0      # [s]

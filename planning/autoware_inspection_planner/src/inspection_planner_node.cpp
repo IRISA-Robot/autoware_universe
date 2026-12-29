@@ -32,6 +32,7 @@
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <std_srvs/srv/trigger.hpp>
 
 #include <lanelet2_core/LaneletMap.h>
 #include <tf2/LinearMath/Transform.h>
@@ -185,6 +186,9 @@ public:
     get("obstacle_look", obstacle_look_);
     get("obstacle_wait", obstacle_wait_);
     get("obstacle_again", obstacle_again_);
+    // The drone flies a way of its own (an interruption, back to the main path): planned again from
+    // where it is after this long beside the flight, while it flies on (no hover). 0: off.
+    follow_again_s_ = declare_parameter<double>("follow_again_s", 3.0);
     buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
     listener_ = std::make_unique<tf2_ros::TransformListener>(*buffer_);
     sub_cloud_ = create_subscription<sensor_msgs::msg::PointCloud2>(
@@ -221,6 +225,28 @@ public:
       this, "inspection_planner");
     pub_command_ = create_publisher<std_msgs::msg::String>("/follow/drone_last_command", latched);
     cli_drone_ = create_client<DroneCommand>("~/service/drone_command");
+    // The operator: the way of the robot again (A* back onto its path, as when it left it). The
+    // flight of the drone stays as it is, nothing is sent to the drone.
+    srv_replan_ = create_service<std_srvs::srv::Trigger>(
+      "~/service/replan", [this](
+                            const std_srvs::srv::Trigger::Request::SharedPtr,
+                            std_srvs::srv::Trigger::Response::SharedPtr r) {
+        if (target_.empty()) {
+          r->success = false;
+          r->message = "no target: nothing to plan again";
+        } else if (pending_.valid() || detour_) {
+          r->success = false;
+          r->message = "it is planning already";
+        } else if (!plan_ || leg_ >= plan_->legs.size()) {
+          r->success = false;
+          r->message = "no path of the robot to plan again (planning, or at its end)";
+        } else {
+          RCLCPP_WARN(get_logger(), "%s: the way of the robot again, asked by the operator", target_.c_str());
+          manual_detour_ = true;
+          r->success = true;
+          r->message = "the way of the robot is planned again (the drone flies on as it is)";
+        }
+      });
 
     sub_target_ = create_subscription<std_msgs::msg::String>(
       "~/input/target", 1, [this](const std_msgs::msg::String::ConstSharedPtr m) { on_target(m->data); });
@@ -1097,6 +1123,45 @@ private:
   /// Nobody may be below the next metre of the flight. Only what perception recognised counts
   /// (not UNKNOWN): the own points of the lidar also find walls, pipes and noise beside the wall
   /// that the flight runs along, and held the robot for minutes with nobody there.
+  /// Is a pedestrian what the robot stands before at block_pose_? Only then the drone is held: the
+  /// edge of a pillar of the map came as an object and held the drone (2026-12-29 pilar7).
+  /// No: it is something of the map. `what` says which one, for the log.
+  bool object_at_block(std::string & what) const
+  {
+    using autoware_perception_msgs::msg::ObjectClassification;
+    if (!objects_ || objects_->header.frame_id != "map" || (now() - objects_->header.stamp).seconds() > 1.0) {
+      return false;
+    }
+    cable::Param c;
+    c.rear = obstacle_body_rear_;
+    const auto drone = drone_ ? std::optional<tf2::Vector3>(tf2::Vector3(drone_->x, drone_->y, drone_->z)) : std::nullopt;
+    const double cs = std::cos(block_pose_.yaw), sn = std::sin(block_pose_.yaw);
+    bool near = false;
+    for (const auto & o : objects_->objects) {
+      const auto best = std::max_element(
+        o.classification.begin(), o.classification.end(),
+        [](const auto & l, const auto & r) { return l.probability < r.probability; });
+      // only a pedestrian holds the drone (2026-12-29): anything else, the drone inspects on
+      const bool known = best != o.classification.end() && best->label == ObjectClassification::PEDESTRIAN;
+      bool here = false;
+      object_points(o, drone, [&](const double x, const double y) {
+        const double dx = x - block_pose_.x, dy = y - block_pose_.y, u = dx * cs + dy * sn, v = -dx * sn + dy * cs;
+        const double d = std::hypot(std::max({u - c.front, -c.rear - u, 0.0}), std::max(std::abs(v) - c.half, 0.0));
+        if (d < obstacle_body_ + 0.3) here = true;
+      });
+      if (!here) continue;
+      const auto & k = o.kinematics.initial_pose_with_covariance.pose.position;
+      char text[120];
+      std::snprintf(text, sizeof(text), "%s (class %d) at %.1f %.1f", known ? "a pedestrian" : "an object, no pedestrian",
+                    best != o.classification.end() ? int(best->label) : -1, k.x, k.y);
+      what = text;
+      if (known) return true;
+      near = true;
+    }
+    if (!near) what = "no perception object there";
+    return false;
+  }
+
   bool obstacles_near_flight() const
   {
     using autoware_perception_msgs::msg::ObjectClassification;
@@ -1132,6 +1197,7 @@ private:
     const double here_line = drone_ ? obstacles_.line(robot_->x, robot_->y, robot_->yaw, *drone_, c) : 9.0;
     if (here < 0.05) {
       what = "obstacle at the robot";
+      block_pose_ = {robot_->x, robot_->y, robot_->yaw};
       return robot_s_;
     }
     for (const auto & q : leg.points) {
@@ -1144,6 +1210,7 @@ private:
       const bool line = check_cable_obstacles_ && l < std::min(obstacle_cable_, here_line - 0.02);
       if (body || line) {
         what = body ? "obstacle on the way" : "obstacle at the cable";
+        block_pose_ = {q.x, q.y, q.yaw};
         return std::max(q.s - obstacle_stop_, robot_s_);
       }
     }
@@ -1205,11 +1272,29 @@ private:
     blocked_since_.reset();
     no_way_.clear();
     detour_ = false;
+    launch_plan();
+  }
+
+  void launch_plan()
+  {
     t_plan_ = now_s();
     pending_ = std::async(std::launch::async, [this, n = target_, q = on_tour() ? parts_[part_] : target_, k = on_tour() ? part_skip_ : 0.0,
                                                r = *robot_, d = *drone_] {
       return make_plan(n, q, k, r, d, floor_, space_);
     });
+  }
+
+  /// The drone flies a way of its own: a new plan from where it is, while it flies on. The old plan
+  /// stays until the new one is there (the robot stands anyway: the drone is beside its flight).
+  void follow_again(const double off)
+  {
+    RCLCPP_WARN(
+      get_logger(), "%s: the drone flies its own way (%.1f m beside the flight, state %u): planned again from where it is",
+      target_.c_str(), off, drone_state_);
+    remember_tour();
+    drop_ahead();
+    following_ = true;
+    launch_plan();
   }
 
   void finish_planning()
@@ -1219,8 +1304,14 @@ private:
     constexpr uint16_t READY = 2;
     if (!auto_ && !target_.empty() && drone_state_ > READY) return;
     auto p = pending_.get();
+    const bool following = following_;
+    following_ = false;
     if (p.target != target_) return;
     detour_ = false;
+    if (following && !p.problem.empty() && plan_) {
+      RCLCPP_WARN(get_logger(), "%s: no plan from where the drone is (%s), the old one stays", target_.c_str(), p.problem.c_str());
+      return;
+    }
     if (!p.problem.empty() && plan_) {  // no way around: the old one stays, the robot too
       no_way_ = p.problem;
       RCLCPP_WARN(get_logger(), "no way around the obstacle: %s", no_way_.c_str());
@@ -1443,6 +1534,19 @@ private:
       // An obstacle (or the cable at one) only stops it unless replan_on_obstacle: a way around may be far.
       bool blocked = (replan_on_obstacle_ && why == "cable is at an obstacle") ||
                      (replan_off_path_ && why == "robot is beside its path");
+      if (manual_detour_) {  // the operator: it stands, and as soon as it does, the way around
+        if (why.empty()) why = "replan asked by the operator";
+        if (std::abs(robot_v_) < 0.02 && !pending_.valid() && !detour_ && leg_ < legs.size() && drone_) {
+          manual_detour_ = false;
+          t_detour_ = t_plan_ = now_s();
+          detour_ = true;
+          RCLCPP_INFO(get_logger(), "the operator asked: looking for the way of the robot again");
+          pending_ = std::async(
+            std::launch::async,
+            [this, p = *plan_, r = *robot_, d = *drone_, s = drone_s_, o = obstacles_, l = leg_,
+             b = robot_s_] { return make_detour(p, r, d, s, o, l, b); });
+        }
+      }
       bool body_blocked = false;  // the robot stands before something in front of it
       if (use_obstacles_ && why.empty() && leg_ < legs.size()) {
         std::string what;
@@ -1505,7 +1609,24 @@ private:
         moving_ = moving_ ? gap > 0.02 : (gap > 0.25 || (gap > 0.02 && gap > to_end - 0.02));
         if (moving_) speed = std::clamp(kp_ * gap, v_min_, v_max_);
       }
-      done_ = leg_ == legs.size() && drone_s_ > plan_->s.back() - 0.3;
+      // The drone is through, the robot can not get further (an obstacle, no way around): its path
+      // ends where it stands, and what comes next is planned from there (2026-12-29 pilar7).
+      const bool drone_through = drone_s_ > plan_->s.back() - 0.3;
+      const bool robot_stuck = leg_ < legs.size() && (body_blocked || blocked || why == "robot is beside its path" ||
+                                                      why == "planning a way around" || !no_way_.empty());
+      if (!drone_through || !robot_stuck) {
+        t_stuck_end_ = now_s();
+      } else if (now_s() - t_stuck_end_ > 3.0 && !pending_.valid()) {
+        RCLCPP_WARN(
+          get_logger(), "%s: the drone is through, the robot can not get further (%s): its path ends here",
+          target_.c_str(), why.c_str());
+        leg_ = legs.size();
+        no_way_.clear();
+        detour_ = false;
+        drop_ahead();
+        why.clear();
+      }
+      done_ = leg_ == legs.size() && drone_through;
       end_of_part = done_ && more_parts() && !ahead_.valid();
       if (done_ && more_parts()) done_ = false;
       if (end_of_part) done_ = false;
@@ -1513,9 +1634,21 @@ private:
       // hover_only_for_obstacles: the drone is held only while the robot stands before an
       // obstacle in front of it (and while it looks for a way around it), never for the other
       // reasons and never because the robot is behind.
-      if (body_blocked) {
+      // Only for a pedestrian; before anything else the drone flies on.
+      std::string at_block;
+      const bool by_object = body_blocked && object_at_block(at_block);
+      if (body_blocked && (by_object != last_by_object_ || !was_blocked_)) {
+        RCLCPP_WARN(
+          get_logger(), "obstacle at %.1f %.1f: %s -> %s", block_pose_.x, block_pose_.y, at_block.c_str(),
+          by_object ? "the drone is held" : "map, the drone goes on");
+      }
+      last_by_object_ = by_object;
+      was_blocked_ = body_blocked;
+      // 2026-12-29: no other limit (the operator: "the drone inspects on")
+      if (body_blocked && !by_object) why += " (not a pedestrian, the drone goes on)";
+      if (by_object) {
         obstacle_hold_ = true;
-      } else if (!blocked && !detour_) {
+      } else if (body_blocked || (!blocked && !detour_)) {
         obstacle_hold_ = false;
       }
       // Never the rule: the drone is at the end of a part and the robot has no path for the next one yet.
@@ -1529,6 +1662,19 @@ private:
       }
       // On the way to a target: from where it hovers now, instead of waiting for ever.
       constexpr uint16_t HOVER = 6;
+      // Flying on a way of its own (inspect 4, interruption 5, to a point 7), still on the way to
+      // where this plan begins: follow it with a new plan from where it is.
+      const bool own_way = drone_state_ == 4 || drone_state_ == 5 || drone_state_ == 7;
+      if (
+        why != "drone is beside its flight" || !own_way || follow_again_s_ <= 0.0 ||
+        drone_s_ > plan_->begin - 1.0) {
+        t_own_way_ = now_s();
+      } else if (
+        now_s() - t_own_way_ > follow_again_s_ && !pending_.valid() && fresh_robot() && fresh_drone() &&
+        have_maps_ && std::abs(robot_v_) < 0.05) {
+        t_own_way_ = now_s();
+        follow_again(off);
+      }
       if (why != "drone is beside its flight" || drone_state_ != HOVER || drone_s_ > plan_->begin - 1.0) {
         t_beside_ = now_s();
       } else if (now_s() - t_beside_ > 5.0 && !pending_.valid()) {
@@ -1734,7 +1880,14 @@ private:
   std::optional<Pose> robot_;
   std::optional<cable::Drone> drone_;
   geometry_msgs::msg::Pose ego_pose_;
-  double robot_z_{0.0}, ground_z_{0.0}, robot_v_{0.0}, t_robot_{0.0}, t_drone_{0.0}, t_command_{0.0}, t_plan_{0.0}, t_rest_{0.0}, t_target_{0.0}, t_marker_{0.0}, t_beside_{0.0};
+  double robot_z_{0.0}, ground_z_{0.0}, robot_v_{0.0}, t_robot_{0.0}, t_drone_{0.0}, t_command_{0.0}, t_plan_{0.0}, t_rest_{0.0}, t_target_{0.0}, t_marker_{0.0}, t_beside_{0.0}, t_own_way_{0.0};
+  double follow_again_s_{3.0};
+  bool following_{false};  // the plan under way follows a drone on its own way
+  bool manual_detour_{false};  // the operator asked for the way of the robot again
+  bool last_by_object_{false}, was_blocked_{false};
+  double t_stuck_end_{0.0};
+  mutable Pose block_pose_{0.0, 0.0, 0.0};  // where the body would be too near the obstacle (free_way)
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr srv_replan_;
   bool again_{false};
   bool again_failed_{false};
   cable::Drone drone_rest_{};  // where it was when it last moved
