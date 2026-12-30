@@ -69,6 +69,13 @@
     body_min: 0.0            # [m] room of the body to the edge of the area in a plan; 0.0 (2026-12-30 user): touching the edge is fine, out of the area still not (was 0.15)
     drone_min_check: false   # false (2026-12-30 user): no least distance drone-body (0.9 m) in a plan
     cable_never_check: false # false (2026-12-30 user): the cable may touch things in a plan (was: never nearer than 0.15 m); it still costs
+    # the drone on its way to a target (take off, interruption, back) flies a way of its own: the robot follows where it really is
+    trail: true              # false: old, a way of the drone is guessed and the robot drives to where the inspection begins
+    trail_distance: 2.5      # [m] middle of the robot to the drone, seen from above
+    trail_speed: 1.0         # [m/s] at most, while it follows (slower when near)
+    trail_every: 0.6         # [s] planned again
+    trail_ahead: 2.0         # [s] it drives to where the drone will be then
+    stop_outside_area: false # false: outside of the area the robot drives on and plans on (around the things of the map); true: old, it stands
     # an interruption: the small area of its target, polygon_target.json in data_dir (a target that is not in it: the whole area)
     target_areas: true       # false: off, the whole area always
     target_area_late: 2.0    # [m] of the inspection: inside from its beginning; if there is no such way, at the latest after this much of it; if not even that: refused

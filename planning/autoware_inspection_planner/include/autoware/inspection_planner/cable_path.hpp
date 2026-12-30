@@ -85,6 +85,17 @@ public:
     return m - r;
   }
 
+  /// Not only in the area: outside it costs `outside` per step length and sample, standing there too (else it stays there), and only the things of the map are kept away from. nullptr: never outside.
+  const Grid2 * things = nullptr;
+  double outside = 5.;
+  int start_gear = 0;        // the gear it drives in now: starting in the other one costs `start_other`. 0: either
+  double start_other = 15.;
+  double body_things(double x, double y, double a) const     // room beside the body to the things of the map; not on the map: free
+  {
+    const Grid2 & g = *things; const double c = std::cos(a), s = std::sin(a), l = (p_.front + p_.rear) / 8, r = std::hypot(l, p_.half); double m = 9;
+    for (int i = 0; i < 4; ++i) { const double u = -p_.rear + l * (2 * i + 1), v = x + u * c, w = y + u * s; if (v < g.x0 || w < g.y0 || v >= g.x0 + g.nx * g.res || w >= g.y0 + g.ny * g.res) continue; m = std::min(m, double(g.at(v, w))); }
+    return m - r;
+  }
   const std::atomic<bool> * stop = nullptr;      // true: no longer needed, plan() throws
   double deadline = 0.0;                         // [s, steady clock] > 0: past it, search() throws "time limit" (2026-12-30)
   static double steady_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -162,7 +173,7 @@ public:
       pool_.push_back(n); to[slot[i]] = {float(c), int(pool_.size() - 1)}; return true;
     };
     const auto wipe = [&] { for (int i : used) slot[i] = -1; used.clear(); };
-    if (start.size() == 3) for (int g : {1, -1}) put({float(start[0]), float(start[1]), float(start[2]), -1, 0, int8_t(g)}, 0, now);
+    if (start.size() == 3) for (int g : {1, -1}) put({float(start[0]), float(start[1]), float(start[2]), -1, 0, int8_t(g)}, start_gear && g != start_gear ? start_other : 0., now);
     else for (int i = 0; i < nx_; ++i) for (int j = 0; j < ny_; ++j) for (int h = 0; h < p_.headings; ++h) {
       Node n{float(x0_ + (i + .5) * p_.cell), float(y0_ + (j + .5) * p_.cell), float((h + .5) * 2 * M_PI / p_.headings - M_PI), -1, 0, 1}; double c = 0;
       const double r = body(n.x, n.y, n.a); if (keep && hard_ == 0 && inside(*keep, p_, n.x, n.y, n.a) < 0) continue; if (r < p_.body_min + .05 || !near(n, D[0], c, p_.drone_min)) continue; const double l = look(n, D, 0, 0);
@@ -192,7 +203,7 @@ public:
       const auto place = [&](Node n, double c) {       // cost of being there while the drone goes from k to k + 1
         double e = 0; const double least = waits(n, k) ? -1. : k < 5 ? beside : p_.drone_min; if (!near(n, D[k], e, least) || !near(n, D[k + 1], e, least)) return false;
         if (keep && k + 1 >= soft_) { const double o = inside(*keep, p_, n.x, n.y, n.a); if (o < 0) { if (k + 1 >= hard_) return false; e += w_outside * std::min(-o, 3.); } }
-        const double r = p_.ignore_cable ? 9. : std::min(look(n, D, k, 0), look(n, D, k + 1, 1)); if (r < (k < 5 ? begin : p_.cable_never)) return false; c += e + behind(n, k) + (r < p_.cable_min ? p_.w_blocked : p_.w_cable * std::max(0., p_.cable_like - r)) + (p_.ignore_cable ? 0. : p_.w_sag * hang(n, D, k + 1)); n.k = k + 1; return put(n, c, next); };
+        const double r = p_.ignore_cable ? 9. : std::min(look(n, D, k, 0), look(n, D, k + 1, 1)); if (r < (k < 5 ? begin : p_.cable_never)) return false; c += e + behind(n, k) + (r < p_.cable_min ? p_.w_blocked : p_.w_cable * std::max(0., p_.cable_like - r)) + (p_.ignore_cable ? 0. : p_.w_sag * hang(n, D, k + 1)); if (things && body(n.x, n.y, n.a) < p_.body_min) c += outside * p_.step; n.k = k + 1; return put(n, c, next); };
       for (const auto & c : now) { if (c.c > best + p_.beam) continue; Node n = pool_[c.n]; n.from = c.n; place(n, c.c); }
       size_t a = 0;
       for (int s = 0; s < steps; ++s) {
@@ -206,7 +217,11 @@ public:
             const double w = t * p_.turn / 2, m = n.a + w / 2; Node q{float(n.x + g * p_.step * std::cos(m)), float(n.y + g * p_.step * std::sin(m)), float(std::remainder(n.a + w, 2 * M_PI)), c.n, 0, int8_t(g), int8_t(g == n.g ? std::min(n.run + 1, 9) : 1)};
             const double plain = p_.step * (g > 0 ? 1. : p_.w_reverse) + (g != n.g ? p_.w_gear : 0.) + p_.w_steer * std::abs(w);      // it costs at least this
             { const long i = index(q); if (i < 0 || (slot[i] >= 0 && next[slot[i]].c <= c.c + plain)) continue; }      // there is a cheaper one already
-            const double r = std::min(body(q.x, q.y, q.a), body((n.x + q.x) / 2, (n.y + q.y) / 2, m)); if (r < p_.body_min && r < body(n.x, n.y, n.a) + .02) continue;      // too near the edge: only away from it
+            const double r = std::min(body(q.x, q.y, q.a), body((n.x + q.x) / 2, (n.y + q.y) / 2, m));
+            if (r < p_.body_min && r < body(n.x, n.y, n.a) + .02) {      // too near the edge: only away from it
+              if (!things) continue;
+              const double b = std::min(body_things(q.x, q.y, q.a), body_things((n.x + q.x) / 2, (n.y + q.y) / 2, m)); if (b < .05 && b < body_things(n.x, n.y, n.a) + .02) continue;
+            }
             place(q, c.c + p_.step * ((g > 0 ? 1. : p_.w_reverse) + p_.w_body * std::max(0., p_.body_like - r) + (lanes_ ? p_.w_lane * lanes_->off(q.x, q.y, q.a) : 0.)) + (g != n.g ? p_.w_gear : 0.) + p_.w_steer * std::abs(w));
           }
         }
