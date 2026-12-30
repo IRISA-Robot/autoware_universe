@@ -228,6 +228,9 @@ public:
     // The drone on its way to a target (take off, interruption, back): the robot follows where it really is
     trail_ = declare_parameter<bool>("trail", true);
     get("wrap_go", wrap_go_);
+    get("trail_again_off", again_off_);
+    get("trail_again_far", again_far_);
+    get("trail_again_s", again_s_);
     get("wrap_most", wrap_most_);
     get("trail_distance", trail_param_.distance);
     get("trail_speed", trail_speed_);
@@ -1812,6 +1815,7 @@ private:
     p.s = {0.0, 0.0};
     plan_ = std::move(p);
     trailing_ = true;
+    trail_part_ = part_;
     flew_ = moving_ = detour_ = manual_detour_ = was_inside_ = false;
     leg_ = 0;
     robot_s_ = drone_s_ = 0.0;
@@ -1854,9 +1858,12 @@ private:
     const double moved = distance(b, d);
     for (size_t n = 0; n < routes_.size(); ++n) {
       const auto & q = routes_[n];
+      // Coming back to a part that was left: not a later part that begins near here, before this one is nearly flown.
+      if (n > 0 && !anywhere && expect_ > 0.0 && expect_ < routes_[0].s.back() - 6.0) break;
+      if (n > 0 && anywhere && moved <= 0.1) break;
       const bool known = !anywhere && n == 0 && expect_ > 0.0;  // near where it left it; else (5 s) anywhere on it
       const double from = known ? expect_ - 4.0 : 0.0;
-      const double to = known ? expect_ + 15.0 : on_tour() ? q.s[q.r.begin] + 30.0 : anywhere ? 1e9 : 2.0;
+      const double to = known ? expect_ + 15.0 : anywhere ? 1e9 : on_tour() ? q.s[q.r.begin] + 30.0 : 2.0;
       double best = 0.5;
       size_t at = 0;
       for (size_t i = 1; i < q.s.size() && q.s[i] <= to; ++i) {
@@ -2019,9 +2026,11 @@ private:
         trailing_ = false;
         anchor_.reset();
         if (on_tour()) {
-          part_ = routes_[join_route_].part;
+          part_ = joined_part_ = routes_[join_route_].part;
           plan_->pieces.push_back({part_, plan_->begin, plan_->s.back()});
         }
+        joined_from_ = on_tour() ? std::optional<std::pair<size_t, double>>{{trail_part_, expect_}} : std::nullopt;
+        t_far_ = t_joined_ = t;
         if (on_tour()) part_skip_ = 0.0;  // an interruption: what is left of the tour stays known
         part_from_ = 0.0;
         drone_s_ = plan_->from;
@@ -2456,6 +2465,32 @@ private:
       const bool seen = fresh_drone();
       double off = seen ? follow_drone() : 0.0;
       off_now = off;
+      if (trail_ && target_ != "pulang" && seen && auto_ && inspects() && !pending_.valid()) {
+        // The plan is not of where the drone really is (another part, another way), or the robot stands far from it.
+        const double away = std::hypot(drone_->x - robot_->x, drone_->y - robot_->y);
+        const bool lost = off > again_off_ || (away > again_far_ && std::abs(robot_v_) < 0.1);
+        if (!lost) t_far_ = now_s();
+        if (off < 0.8 && now_s() - t_joined_ > 10.0) joined_from_.reset();  // it was the right one
+        if (now_s() - t_far_ > again_s_) {
+          RCLCPP_WARN(
+            get_logger(), "%s: the drone is %.1f m beside its flight and %.1f m from the robot: the robot follows the drone again", target_.c_str(), off, away);
+          t_far_ = now_s();
+          if (joined_from_ && on_tour()) {  // back to the part it was on before
+            const auto [part, expect] = *joined_from_;
+            joined_from_.reset();
+            drop_ahead();
+            part_ = part;
+            start_trailing(0.0);
+            expect_ = part == joined_part_ ? 0.0 : expect;
+            flew_ = true;
+          } else {
+            start_trailing_here();
+          }
+          return;
+        }
+      } else {
+        t_far_ = now_s();
+      }
       // Last gate of the take off: the drone says it is up (it inspects), although its position
       // has not been seen at the top of the climb yet. The position logic above stays.
       if (seen && plan_->climb_s > 0.0 && drone_s_ < plan_->climb_s && inspects()) {
@@ -2976,6 +3011,9 @@ private:
   cable::TrailParam trail_param_{};
   double trail_speed_{1.0}, trail_every_{0.6}, trail_ahead_{2.0};
   std::vector<Route> routes_;
+  double again_off_{2.5}, again_far_{6.0}, again_s_{3.0}, t_far_{0.0}, t_joined_{0.0};
+  size_t trail_part_{0}, joined_part_{0};
+  std::optional<std::pair<size_t, double>> joined_from_;  // the part and [m] of it before the last plan was taken over
   double expect_{0.0};      // [m] of routes_[0]: how far it was flown before
   double t_trail_{-1e9}, t_join_{-1e9}, t_on_route_{0.0}, t_wide_{0.0}, t_hover_{0.0}, t_moves_{0.0};
   bool flew_{false};        // it has been on its way since the target came
