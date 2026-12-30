@@ -180,6 +180,7 @@ public:
       if (p_.cable_never > -1e8 && l < .25) continue;  // 2026-12-30: no cable rule when cable_never is off
       c += 4 * (p_.w_cable * std::max(0., p_.cable_like - l) + p_.w_body * std::max(0., p_.body_like - r)); for (int g : {1, -1}) { n.g = g; put(n, c, now); } }
     if (now.empty()) throw std::runtime_error("no place to stand at the beginning");
+    const double out_most = start.size() == 3 ? std::min(-.05, body(start[0], start[1], start[2]) - .01) : 0.;
     wipe(); double begin = p_.cable_never, beside = p_.drone_min;      // where it stands already the cable or the drone may be nearer than that: then it may leave, for the first samples
     if (start.size() == 3) { const Node & n = pool_[now[0].n]; for (size_t i = 0; i < std::min<size_t>(D.size(), 6); ++i) if (!D[i].over) beside = std::min(beside, gap(n, D[i]) - .02); begin = std::max(.03, std::min(begin, std::min(look(n, D, 0, 0), D.size() > 1 ? look(n, D, 1, 1) : 9.) - .02)); line_[1].assign(line_[1].size(), -1.F); }
     if (p_.ignore_cable || p_.cable_never < -1e8) begin = -1e9;  // 2026-12-30: cable_never off
@@ -219,7 +220,8 @@ public:
             { const long i = index(q); if (i < 0 || (slot[i] >= 0 && next[slot[i]].c <= c.c + plain)) continue; }      // there is a cheaper one already
             const double r = std::min(body(q.x, q.y, q.a), body((n.x + q.x) / 2, (n.y + q.y) / 2, m));
             if (r < p_.body_min && r < body(n.x, n.y, n.a) + .02) {      // too near the edge: only away from it
-              if (!things) continue;
+              // the area is a must: from inside never out (5 cm: a robot at its very edge has to be able to leave it); from outside only not farther out
+              if (!things || r < out_most || (r < -.05 && body(n.x, n.y, n.a) >= 0)) continue;
               const double b = std::min(body_things(q.x, q.y, q.a), body_things((n.x + q.x) / 2, (n.y + q.y) / 2, m)); if (b < .05 && b < body_things(n.x, n.y, n.a) + .02) continue;
             }
             place(q, c.c + p_.step * ((g > 0 ? 1. : p_.w_reverse) + p_.w_body * std::max(0., p_.body_like - r) + (lanes_ ? p_.w_lane * lanes_->off(q.x, q.y, q.a) : 0.)) + (g != n.g ? p_.w_gear : 0.) + p_.w_steer * std::abs(w));

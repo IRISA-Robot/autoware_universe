@@ -6,6 +6,7 @@
 #include "projection_path.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
@@ -21,7 +22,7 @@ struct TrailParam
 /// Empty or one step: it stands. Never throws for a robot outside of the area.
 inline std::vector<Step> trail_plan(
   const Grid2 & floor, const Grid2 & things, const Grid3 & space, Param p, const TrailParam & t, const Drone & drone,
-  const std::vector<double> & start, const int gear)
+  const std::vector<double> & start, const int gear, const std::array<double, 2> * via = nullptr)  // via: first there, round a pillar
 {
   const double away = std::hypot(drone.x - start[0], drone.y - start[1]);
   // how long the way is, around what is in between
@@ -34,6 +35,10 @@ inline std::vector<Step> trail_plan(
     double l = 0;
     int i = ai, j = aj;
     for (const auto & c : w) {
+      if (w.size() == 1) {  // straight and free: points on it too
+        const int n = std::max(1, int(std::hypot(c.first - i, c.second - j) * floor.res / .3));
+        for (int m = 1; m < n; ++m) between.push_back({grid.cx(i + (c.first - i) * m / n), grid.cy(j + (c.second - j) * m / n)});
+      }
       l += std::hypot(c.first - i, c.second - j) * floor.res;
       i = c.first;
       j = c.second;
@@ -65,8 +70,8 @@ inline std::vector<Step> trail_plan(
   const auto no_nearer = [&](const std::vector<Step> & r) { return away > t.distance + 1. && (r.empty() || left(r.back()) > away - .5); };
   // In the area. Where it stands outside, or can not get away from its very edge: also over the edge, around the things of the map.
   std::vector<Step> r;
-  bool out = q.body(start[0], start[1], start[2]) < 0.;
-  for (;;) {
+  bool out = !via && q.body(start[0], start[1], start[2]) < 0.;
+  while (!via) {
     q.things = out ? &things : nullptr;
     try {
       r = q.search(D, start, {});
@@ -77,10 +82,10 @@ inline std::vector<Step> trail_plan(
     out = true;
   }
   // Something is in between and it does not come nearer: first a few metres along the way around it, the cable not asked.
-  if (no_nearer(r) && between.size() > 2) {
-    auto to = between.back();
+  if (via || (no_nearer(r) && between.size() > 2)) {
+    auto to = via ? std::pair{(*via)[0], (*via)[1]} : between.back();
     double l = 0;
-    for (size_t i = 1; i < between.size(); ++i) {
+    for (size_t i = 1; !via && i < between.size(); ++i) {
       l += std::hypot(between[i].first - between[i - 1].first, between[i].second - between[i - 1].second);
       if (l > 4.) {
         to = between[i];

@@ -227,6 +227,8 @@ public:
     use_target_areas_ = declare_parameter<bool>("target_areas", true);
     // The drone on its way to a target (take off, interruption, back): the robot follows where it really is
     trail_ = declare_parameter<bool>("trail", true);
+    get("wrap_go", wrap_go_);
+    get("wrap_most", wrap_most_);
     get("trail_distance", trail_param_.distance);
     get("trail_speed", trail_speed_);
     get("trail_every", trail_every_);
@@ -246,6 +248,7 @@ public:
     dir_ = declare_parameter<std::string>("data_dir", "");
     declare_parameter<std::string>("save_maps_to", "");
     if (use_target_areas_) {
+      load_pillars();
       areas_ = cable::load_target_areas(dir_ + "/polygon_target.json");
       RCLCPP_INFO(get_logger(), "%zu targets with a small area of their own", areas_.size());
     }
@@ -1654,6 +1657,123 @@ private:
     std::string problem;
   };
 
+  // ---- the cable round the pillars. The straight line robot-drone knows nothing of how it came to be there: here the
+  // angle the drone has gone round each pillar less that of the robot. 0: same side; 180 deg: the line goes through it; more: wound.
+  struct Pillar
+  {
+    double x, y;
+    double turn{0.0};  // [rad] of the drone ahead of the robot, counter-clockwise
+    double robot{0.0}, drone{0.0};
+    bool known{false};
+  };
+  std::vector<Pillar> pillars_;
+  double wrap_go_{1.4}, wrap_most_{2.6}, t_unwrap_{-1e9};
+  int round_{-1};  // the pillar the robot goes round now
+
+  void load_pillars()
+  {
+    pillars_.clear();
+    for (int n = 1; n < 50; ++n) {
+      std::ifstream in(dir_ + "/pilar" + std::to_string(n) + ".txt");
+      if (!in) break;
+      double x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+      for (std::string line; std::getline(in, line);) {
+        double x, y;
+        if (!(std::istringstream(line) >> x >> y)) continue;
+        x0 = std::min(x0, x); x1 = std::max(x1, x);
+        y0 = std::min(y0, y); y1 = std::max(y1, y);
+      }
+      if (x1 > x0) pillars_.push_back({(x0 + x1) / 2, (y0 + y1) / 2});
+    }
+    RCLCPP_INFO(get_logger(), "%zu pillars the cable must not be wound round", pillars_.size());
+  }
+
+  void follow_wraps()
+  {
+    if (!fresh_robot() || !fresh_drone()) return;
+    for (auto & p : pillars_) {
+      const double r = std::atan2(robot_->y - p.y, robot_->x - p.x);
+      const double d = std::atan2(drone_->y - p.y, drone_->x - p.x);
+      if (!p.known || drone_state_ <= 2) {  // on the floor: nothing wound
+        p.turn = std::remainder(d - r, 2.0 * M_PI);
+        p.known = true;
+      } else {
+        p.turn += std::remainder(d - p.drone, 2.0 * M_PI) - std::remainder(r - p.robot, 2.0 * M_PI);
+      }
+      p.robot = r;
+      p.drone = d;
+    }
+  }
+
+  static bool near_pillar(const Pillar & p, const double x, const double y) { return std::hypot(x - p.x, y - p.y) < 4.0; }
+
+  /// [rad] the most round any pillar the drone or the robot is near.
+  double cable_wrapped() const
+  {
+    double most = 0.0;
+    for (const auto & p : pillars_) {
+      if (near_pillar(p, drone_->x, drone_->y) || near_pillar(p, robot_->x, robot_->y)) most = std::max(most, std::abs(p.turn));
+    }
+    return most;
+  }
+
+  /// A place farther round the pillar, on the way the drone went; none: the robot is on its side already.
+  std::optional<std::array<double, 2>> way_round(const Pose & from)
+  {
+    int at = -1;
+    double most = wrap_go_;
+    for (size_t n = 0; n < pillars_.size(); ++n) {
+      const auto & p = pillars_[n];
+      if (!near_pillar(p, drone_->x, drone_->y) && !near_pillar(p, robot_->x, robot_->y)) continue;
+      const double t = std::abs(p.turn);
+      if (t > (round_ == static_cast<int>(n) ? 0.6 : wrap_go_) && t > (at < 0 ? 0.0 : most)) {
+        at = static_cast<int>(n);
+        most = t;
+      }
+    }
+    round_ = at;
+    if (at < 0) return std::nullopt;
+    const auto & p = pillars_[at];
+    const double here = std::atan2(from.y - p.y, from.x - p.x);
+    const double left = p.turn - std::remainder(here - p.robot, 2.0 * M_PI);
+    const double go = std::copysign(std::min(std::abs(left), 1.2), left);
+    const double r = std::clamp(std::hypot(from.x - p.x, from.y - p.y), 2.3, 2.8);
+    const cable::ProjectionPath free{floor_, 0.4};
+    std::array<double, 2> to{p.x + r * std::cos(here + go), p.y + r * std::sin(here + go)};
+    int i = 0, j = 0;
+    if (free.snap(to[0], to[1], i, j, 1.0)) to = {free.cx(i), free.cy(j)};
+    return to;
+  }
+
+  /// [rad] the most the plan winds round a pillar, from how it is now. `at`: the sample of the flight where the drone is.
+  double plan_winds(const Plan & p, const std::vector<Pillar> & now, const Pose & start) const
+  {
+    double most = 0.0;
+    for (auto q : now) {
+      q.turn -= std::remainder(std::atan2(start.y - q.y, start.x - q.x) - q.robot, 2.0 * M_PI);
+      q.robot = std::atan2(start.y - q.y, start.x - q.x);
+      size_t leg = 0, i = 0;
+      for (size_t k = 0; k < p.flight.size(); ++k) {
+        const double d = std::atan2(p.flight[k].y - q.y, p.flight[k].x - q.x);
+        q.turn += std::remainder(d - q.drone, 2.0 * M_PI);
+        q.drone = d;
+        Point e{start.x, start.y, 0, 0, 0};
+        while (leg < p.legs.size() && p.legs[leg].points[i].k <= static_cast<int>(k)) {
+          e = p.legs[leg].points[i];
+          const double r = std::atan2(e.y - q.y, e.x - q.x);
+          q.turn -= std::remainder(r - q.robot, 2.0 * M_PI);
+          q.robot = r;
+          if (++i >= p.legs[leg].points.size()) {
+            ++leg;
+            i = 0;
+          }
+        }
+        if (near_pillar(q, p.flight[k].x, p.flight[k].y)) most = std::max(most, std::abs(q.turn));
+      }
+    }
+    return most;
+  }
+
   /// The robot follows the drone until that is on the flight of its target; from there an inspection plan.
   /// skip: [m] of the first piece that were inspected before.
   void start_trailing(const double skip)
@@ -1766,7 +1886,7 @@ private:
   }
 
   /// The plan of the inspection from sample `at` of the flight on, from where the robot will be. No way there of the drone in it.
-  Plan make_join(const std::string & target, const Route & q, const size_t at, const Pose robot) const
+  Plan make_join(const std::string & target, const Route & q, const size_t at, const Pose robot, const std::vector<Pillar> wound) const
   {
     Plan p;
     p.target = target;
@@ -1782,33 +1902,57 @@ private:
       const double away = std::hypot(rest[0].x - robot.x, rest[0].y - robot.y);
       const double most = std::max(2.0, away - 4.5 + 1.0);  // the distance at the beginning is nothing the path could help
       cable::Transfer t;
-      // First with all rules on: they also cut the search, it takes a third of the time. Then as the parameters
-      // say, then out of the small area of the target, at last out of the whole area (around the things of the map).
-      for (int k = 0; k < 4; ++k) {
+      const double t_end = cable::Planner::steady_now() + 6.0;
+      std::string last = "no path";
+      bool found = false;
+      // The area is a must, and so is the small area of the target; only how soon the robot has to be in that differs:
+      // it comes from somewhere. First with the rules of cable and distance (they also cut the search), then as the
+      // parameters say. No plan: it goes on following the drone. A plan that winds the cable round a pillar is none.
+      const auto * small = area_of(target, q.piece);
+      struct Try
+      {
+        bool strict;
+        double late;
+      };
+      const std::vector<Try> tries = small ? std::vector<Try>{{true, area_late_}, {true, 5.0}, {false, 5.0}, {true, 9.0}, {false, 9.0}} : std::vector<Try>{{true, 0.0}, {false, 0.0}};
+      for (size_t k = 0; k < tries.size() && !found; ++k) {
         auto c = robot_param_;
         c.reach = std::max(7.5, away + 1.0);  // where it stands has to be in what is searched
-        if (k == 0) {
+        if (tries[k].strict) {
           c.reach_check = true;
           c.drone_min = 0.9;
           c.cable_never = 0.15;
         }
         cable::Planner planner(floor_, space_, c, &lanes_);
-        planner.keep = k < 2 ? area_of(target, q.piece) : nullptr;
-        if (k == 2 && !area_of(target, q.piece)) continue;
+        planner.deadline = t_end;
+        planner.keep = small;
         planner.approach = area_approach_;
-        p.late = planner.late = planner.keep ? area_late_ : 0.0;
-        if (k == 3) planner.things = &known_;
-        else back_inside(planner, robot);
-        t = cable::follow_flight(planner, rest, begin, start, p.goal, q.r.next);
-        if (!t.steps.empty() && t.bad <= most) {
-          p.kind_why = k == 0 ? "" : k == 1 ? "looser rules" : k == 2 ? "out of the small area" : "out of the area";
+        p.late = planner.late = tries[k].late;
+        back_inside(planner, robot);
+        try {
+          t = cable::follow_flight(planner, rest, begin, start, p.goal, q.r.next);
+        } catch (const std::runtime_error & e) {
+          last = e.what();
           break;
         }
+        if (t.steps.empty() || t.bad > most) {
+          last = t.steps.empty() ? t.why : "the robot can not follow all of it";
+          continue;
+        }
+        p.flight = t.flight;
+        p.legs.clear();
+        make_legs(t.steps, p);
+        const double wind = plan_winds(p, wound, robot);
+        if (wind > wrap_most_) {
+          last = "it winds the cable " + std::to_string(static_cast<int>(wind * 180.0 / M_PI)) + " deg round a pillar";
+          continue;
+        }
+        char text[80];
+        std::snprintf(text, sizeof(text), "%s, in its small area after %.0f m", tries[k].strict ? "all rules" : "looser rules", tries[k].late);
+        p.kind_why = small ? text : tries[k].strict ? "" : "looser rules";
+        found = true;
       }
-      if (t.steps.empty()) throw std::runtime_error(t.why);
-      if (t.bad > most) throw std::runtime_error("the robot can not follow all of it");
-      p.flight = t.flight;
-      make_legs(t.steps, p);
+      if (!found) throw std::runtime_error(last);
       p.s = {0.0};
       for (size_t i = 1; i < p.flight.size(); ++i) p.s.push_back(p.s.back() + distance(p.flight[i - 1], p.flight[i]));
       p.begin = p.s[t.begin];
@@ -1916,12 +2060,12 @@ private:
       } else {
         const auto on = found;
         if (on->first == 0) expect_ = std::max(0.1, routes_[0].s[on->second]);
-        if (t - t_on_route_ > 0.8 && !join_.valid() && !trail_job_.valid() && t - t_join_ > 4.0 && dropped_.size() < 2 && auto_) {
+        if (t - t_on_route_ > 0.8 && !join_.valid() && !trail_job_.valid() && t - t_join_ > (round_ >= 0 || cable_wrapped() > 0.8 ? 1.0 : 4.0) && dropped_.size() < 2 && auto_) {
           t_join_ = t;
           join_from_ = end_of_trail();
           join_route_ = on->first;
-          join_ = std::async(std::launch::async, [this, n = target_, q = routes_[on->first], i = on->second, r = join_from_] {
-            return make_join(n, q, i, r);
+          join_ = std::async(std::launch::async, [this, n = target_, q = routes_[on->first], i = on->second, r = join_from_, w = pillars_] {
+            return make_join(n, q, i, r, w);
           });
         }
       }
@@ -1955,7 +2099,7 @@ private:
     if (leg_ < legs.size()) {
       limit = legs[leg_].points.back().s;
       const double d = seen ? std::hypot(drone_->x - robot_->x, drone_->y - robot_->y) : 9.0;
-      if (d < trail_param_.distance - 0.7 && cable > 0.2 && !join_.valid()) limit = robot_s_;  // near enough already
+      if (d < trail_param_.distance - 0.7 && cable > 0.2 && round_ < 0 && !join_.valid()) limit = robot_s_;  // near enough already
       const double gap = limit - robot_s_;
       if (why.empty()) {
         moving_ = moving_ ? gap > 0.02 : gap > 0.25 || (gap > 0.02 && leg_ + 1 < legs.size());
@@ -2028,6 +2172,7 @@ private:
         anchor_leg_ = leg_;
       }
     }
+    const auto via = way_round(from);
     auto to = *drone_;  // where it will be when the robot gets there, else the robot is always that much behind
     const double dt = t - t_mark_ + 1.0;
     const double vx = (to.x - drone_before_.x) / dt, vy = (to.y - drone_before_.y) / dt, v = std::hypot(vx, vy);
@@ -2035,10 +2180,10 @@ private:
       to.x += vx * trail_ahead_;
       to.y += vy * trail_ahead_;
     }
-    trail_job_ = std::async(std::launch::async, [this, from, gear, d = to, c = robot_param_, w = trail_param_] {
+    trail_job_ = std::async(std::launch::async, [this, from, gear, d = to, via, c = robot_param_, w = trail_param_] {
       Trail r;
       try {
-        r.steps = cable::trail_plan(floor_, known_, space_, c, w, d, {from.x, from.y, from.yaw}, gear);
+        r.steps = cable::trail_plan(floor_, known_, space_, c, w, d, {from.x, from.y, from.yaw}, gear, via ? &*via : nullptr);
       } catch (const std::exception & e) {
         r.problem = e.what();
       }
@@ -2292,6 +2437,7 @@ private:
       t_marker_ = now_s();
       std::ofstream{marker_} << target_;
     }
+    follow_wraps();
     std::string why;
     double speed = 0.0;
     double limit = 0.0;  // [m] on this leg
@@ -2373,6 +2519,14 @@ private:
         why = OUT_OF_AREA;
       } else if (check_cable_obstacles_ && cable < cable_min_ && behind < 0.1) {  // off with the cable check
         why = "cable is at an obstacle";
+      }
+      if (
+        trail_ && target_ != "pulang" && why.empty() && !pending_.valid() && inspects() && cable_wrapped() > wrap_most_ &&
+        now_s() - t_unwrap_ > 8.0) {
+        t_unwrap_ = now_s();
+        RCLCPP_WARN(get_logger(), "%s: the drone is %.0f deg farther round a pillar than the robot: the robot goes after it", target_.c_str(), cable_wrapped() * 180.0 / M_PI);
+        start_trailing_here();
+        return;
       }
       if (trail_ && target_ != "pulang" && why == "robot is beside its path" && !pending_.valid()) {
         RCLCPP_WARN(get_logger(), "%s: the robot is %.1f m beside its path: planned again from where it is", target_.c_str(), beside);
@@ -2561,7 +2715,7 @@ private:
       "\"leg\": %zu, \"legs\": %zu, \"behind\": %.2f, \"cable\": %.2f, \"speed\": %.2f, \"drone_held\": %s, "
       "\"part\": \"%s\", \"part_n\": %zu, \"parts\": %zu, \"begin\": %.2f, "
       "\"plan\": \"%s\", \"plan_why\": \"%s\", \"plan_s\": %.1f, \"drone_off\": %.2f, \"robot_off\": %.2f, "
-      "\"drone_state\": %u, \"auto\": %s, \"always_loose\": %s, \"obstacles\": %s, \"auto_hover\": %s}",
+      "\"drone_state\": %u, \"auto\": %s, \"always_loose\": %s, \"obstacles\": %s, \"auto_hover\": %s, \"wound\": %.0f}",
       target_.empty() ? "IDLE" : !failed_.empty() ? "FAILED" : !plan_ ? "PLANNING" : done_ ? "DONE" : "FOLLOW",
       target_.c_str(), why.c_str(), plan_ ? plan_->offset + drone_s_ : 0.0,
       plan_ ? plan_->offset + part_end() : 0.0, leg_,
@@ -2570,7 +2724,8 @@ private:
       plan_ && !trailing_ ? plan_->offset + plan_->begin : -1.0,
       plan_ ? kind.first.c_str() : "", kind_why.substr(0, 300).c_str(), plan_s_, off_now, beside_now,
       static_cast<unsigned>(drone_state_), auto_ ? "true" : "false", always_loose_ ? "true" : "false",
-      use_obstacles_ ? "true" : "false", auto_hover_ ? "true" : "false");
+      use_obstacles_ ? "true" : "false", auto_hover_ ? "true" : "false",
+      fresh_robot() && fresh_drone() ? cable_wrapped() * 180.0 / M_PI : 0.0);
     std_msgs::msg::String m;
     m.data = text;
     pub_status_->publish(m);

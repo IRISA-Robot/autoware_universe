@@ -75,6 +75,8 @@
     trail_speed: 1.0         # [m/s] at most, while it follows (slower when near)
     trail_every: 0.6         # [s] planned again
     trail_ahead: 2.0         # [s] it drives to where the drone will be then
+    wrap_go: 1.4             # [rad] the drone this much farther round a pillar than the robot: the robot goes round it too, the same way
+    wrap_most: 2.6           # [rad] 3.14: the straight line goes through the pillar. A plan with more than this is not used; in a plan: back to following
     stop_outside_area: false # false: outside of the area the robot drives on and plans on (around the things of the map); true: old, it stands
     # an interruption: the small area of its target, polygon_target.json in data_dir (a target that is not in it: the whole area)
     target_areas: true       # false: off, the whole area always
