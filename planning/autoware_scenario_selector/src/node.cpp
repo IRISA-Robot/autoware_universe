@@ -202,7 +202,9 @@ void ScenarioSelectorNode::updateCurrentScenario()
   // recovery happens exactly where the map says nothing special is going on.
   if (enable_recovery_scenario_ || inspection_active_ || isCurrentRecovery()) {
     const auto recovery_active = isForceRecoveryActive();
-    if (recovery_active && isAutonomous()) {
+    // [INSPECTION] also before AUTONOMOUS: the controllers must be ready with the trajectory where the robot
+    // stands, else (robot outside of the lanes, across them) the mode never becomes available
+    if (recovery_active && (inspection_active_ || isAutonomous())) {
       if (!isCurrentRecovery()) {
         current_scenario_ = autoware_internal_planning_msgs::msg::Scenario::RECOVERY;
         lane_driving_stop_time_ = {};
