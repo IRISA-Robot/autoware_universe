@@ -5,6 +5,7 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <string>
 #include <fstream>
@@ -54,6 +55,8 @@ struct Param
   double w_reverse = 1., w_gear = 40., w_gear_low = 2., w_steer = .15, w_body = 3., w_cable = 2., w_dist = 2.5, w_sag = 1.5, w_blocked = 40., w_side = 1.5, w_behind = 6., w_lane = 5., side_slack = .6;  // [rad] free to either side
   int min_leg = 2;                                         // steps before the gear may change again: the wheels do not start for less than 0.5 m
   double beam = 100., reach = 7.5, cell = .2; int headings = 24;
+  bool ignore_cable = false;
+  bool reach_check = true;                                 // false: the drone may be any distance away (reach only sizes the grid)                               // loose plan (2026-12-30): the cable is not looked at at all
 };
 
 class Planner
@@ -83,6 +86,8 @@ public:
   }
 
   const std::atomic<bool> * stop = nullptr;      // true: no longer needed, plan() throws
+  double deadline = 0.0;                         // [s, steady clock] > 0: past it, search() throws "time limit" (2026-12-30)
+  static double steady_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
   double body_min() const { return p_.body_min; }
   void body_min(double m) { p_.body_min = m; }
   double body(double x, double y, double a) const          // room beside the body: four circles
@@ -161,14 +166,15 @@ public:
     else for (int i = 0; i < nx_; ++i) for (int j = 0; j < ny_; ++j) for (int h = 0; h < p_.headings; ++h) {
       Node n{float(x0_ + (i + .5) * p_.cell), float(y0_ + (j + .5) * p_.cell), float((h + .5) * 2 * M_PI / p_.headings - M_PI), -1, 0, 1}; double c = 0;
       const double r = body(n.x, n.y, n.a); if (keep && hard_ == 0 && inside(*keep, p_, n.x, n.y, n.a) < 0) continue; if (r < p_.body_min + .05 || !near(n, D[0], c, p_.drone_min)) continue; const double l = look(n, D, 0, 0);
-      if (l < .25) continue;
+      if (p_.cable_never > -1e8 && l < .25) continue;  // 2026-12-30: no cable rule when cable_never is off
       c += 4 * (p_.w_cable * std::max(0., p_.cable_like - l) + p_.w_body * std::max(0., p_.body_like - r)); for (int g : {1, -1}) { n.g = g; put(n, c, now); } }
     if (now.empty()) throw std::runtime_error("no place to stand at the beginning");
     wipe(); double begin = p_.cable_never, beside = p_.drone_min;      // where it stands already the cable or the drone may be nearer than that: then it may leave, for the first samples
     if (start.size() == 3) { const Node & n = pool_[now[0].n]; for (size_t i = 0; i < std::min<size_t>(D.size(), 6); ++i) if (!D[i].over) beside = std::min(beside, gap(n, D[i]) - .02); begin = std::max(.03, std::min(begin, std::min(look(n, D, 0, 0), D.size() > 1 ? look(n, D, 1, 1) : 9.) - .02)); line_[1].assign(line_[1].size(), -1.F); }
+    if (p_.ignore_cable || p_.cable_never < -1e8) begin = -1e9;  // 2026-12-30: cable_never off
     // It took off from the robot and flies away over it: the robot may stand still below until it has passed, instead of driving out of its way.
     size_t below = 0;
-    if (start.size() == 3) for (const Node & n = pool_[0]; below < D.size() && D[below].z > p_.over_z && gap(n, D[below]) < p_.drone_min; ) ++below;
+    if (start.size() == 3) for (const Node & n = pool_[0]; below < D.size() && D[below].z > p_.over_z && gap(n, D[below]) < (p_.drone_min > 0 ? p_.drone_min : .9); ) ++below;  // the take off over the robot, also with drone_min off
     below_ = below;
     // ... and then it follows behind, along the line the drone has flown, for the first metres: beside it is as good for the cable, but a swerve for nothing.
     const auto behind = [&](const Node & n, size_t k) {
@@ -179,13 +185,14 @@ public:
     const auto waits = [&](const Node & n, size_t k) { return k <= below && below > 0 && std::hypot(n.x - start[0], n.y - start[1]) < 1e-3; };
     for (size_t k = 0; k + 1 < D.size(); ++k) {
       if (stop && *stop) throw std::runtime_error("not needed");
+      if (deadline > 0.0 && steady_now() > deadline) throw std::runtime_error("time limit");
       const double ds = std::sqrt(std::pow(D[k + 1].x - D[k].x, 2) + std::pow(D[k + 1].y - D[k].y, 2) + std::pow(D[k + 1].z - D[k].z, 2));
       const int steps = std::max(1, int(p_.speed * ds / D[k].v / p_.step + .3)); next.clear(); if (k) { std::swap(line_[0], line_[1]); std::swap(sag_[0], sag_[1]); } else line_[0].assign(line_[0].size(), -1.F); line_[1].assign(line_[1].size(), -1.F); sag_[1].assign(sag_[1].size(), -1.F);
       float best = 1e9; for (const auto & c : now) best = std::min(best, c.c);
       const auto place = [&](Node n, double c) {       // cost of being there while the drone goes from k to k + 1
         double e = 0; const double least = waits(n, k) ? -1. : k < 5 ? beside : p_.drone_min; if (!near(n, D[k], e, least) || !near(n, D[k + 1], e, least)) return false;
         if (keep && k + 1 >= soft_) { const double o = inside(*keep, p_, n.x, n.y, n.a); if (o < 0) { if (k + 1 >= hard_) return false; e += w_outside * std::min(-o, 3.); } }
-        const double r = std::min(look(n, D, k, 0), look(n, D, k + 1, 1)); if (r < (k < 5 ? begin : p_.cable_never)) return false; c += e + behind(n, k) + (r < p_.cable_min ? p_.w_blocked : p_.w_cable * std::max(0., p_.cable_like - r)) + p_.w_sag * hang(n, D, k + 1); n.k = k + 1; return put(n, c, next); };
+        const double r = p_.ignore_cable ? 9. : std::min(look(n, D, k, 0), look(n, D, k + 1, 1)); if (r < (k < 5 ? begin : p_.cable_never)) return false; c += e + behind(n, k) + (r < p_.cable_min ? p_.w_blocked : p_.w_cable * std::max(0., p_.cable_like - r)) + (p_.ignore_cable ? 0. : p_.w_sag * hang(n, D, k + 1)); n.k = k + 1; return put(n, c, next); };
       for (const auto & c : now) { if (c.c > best + p_.beam) continue; Node n = pool_[c.n]; n.from = c.n; place(n, c.c); }
       size_t a = 0;
       for (int s = 0; s < steps; ++s) {
@@ -244,7 +251,7 @@ private:
   {
     const double dx = d.x - n.x, dy = d.y - n.y, u = dx * std::cos(n.a) + dy * std::sin(n.a), v = -dx * std::sin(n.a) + dy * std::cos(n.a);
     const double b = std::hypot(std::max({u - p_.front, -p_.rear - u, 0.}), std::max(std::abs(v) - p_.half, 0.)); if (b < least && !d.over) return false;
-    const double h = std::hypot(dx, dy); if (h > p_.reach) return false;
+    const double h = std::hypot(dx, dy); if (p_.reach_check && h > p_.reach) return false;
     if (!std::isnan(d.out)) c += p_.w_side * std::pow(std::max(0., std::abs(std::remainder(std::atan2(-dy, -dx) - d.out, 2 * M_PI)) - p_.side_slack), 2) / 2;
     c += p_.w_dist * std::pow(std::max(0., std::hypot(u - (p_.front - p_.rear) / 2, v) - p_.dist_like), 2) / 2; return true;
   }

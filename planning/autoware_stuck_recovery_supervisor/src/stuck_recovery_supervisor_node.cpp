@@ -508,6 +508,17 @@ void StuckRecoverySupervisorNode::setup_interfaces()
     [this](const autoware_adapi_v1_msgs::msg::RouteState::ConstSharedPtr msg) {
       route_state_ = msg;
     });
+  // [INSPECTION] 2026-12-30: the inspection planner drives (it stops to wait for the drone); the
+  // supervisor stays out of it: no SUSPECT, no RECOVERY, no recovery AEB while it is active.
+  sub_inspection_active_ = create_subscription<std_msgs::msg::Bool>(
+    "/planning/inspection/active", rclcpp::QoS{1}.transient_local(),
+    [this](const std_msgs::msg::Bool::ConstSharedPtr msg) {
+      if (msg->data != inspection_active_) {
+        RCLCPP_INFO(get_logger(), "inspection %s: the supervisor %s", msg->data ? "active" : "off",
+          msg->data ? "stands aside" : "watches again");
+      }
+      inspection_active_ = msg->data;
+    });
   sub_op_mode_ = create_subscription<autoware_adapi_v1_msgs::msg::OperationModeState>(
     param_.topic_operation_mode, latched,
     [this](const autoware_adapi_v1_msgs::msg::OperationModeState::ConstSharedPtr msg) {
@@ -1055,7 +1066,7 @@ void StuckRecoverySupervisorNode::classify_stop()
 
 bool StuckRecoverySupervisorNode::is_operational() const
 {
-  if (!operation_mode_) {
+  if (!operation_mode_ || inspection_active_) {  // [INSPECTION]
     return false;
   }
   if (

@@ -13,7 +13,7 @@
     run_out: 0.4             # [m] of trajectory beyond the place of the moment: the wheels do not start for a stop nearer than 0.2
     drone_timeout: 3.0       # [s] position of the drone older than this: stand still (0.5 -> 3.0 2026-12-29)
     odom_timeout: 3.0        # [s] the same for the robot (0.5 -> 3.0 2026-12-29)
-    drone_off_flight: 0.8    # [m] farther beside its flight than this: a warning, and with drone_off_stop the robot stands still
+    drone_off_flight: 1.5    # [m] farther beside its flight than this (3D): "beside its flight", the search for it farther on may begin (0.8 -> 1.5 2026-12-30)
     drone_off_stop: false    # false (2026-12-29): the robot goes on beside a drone that is off its flight, as far as the drone has come along it. Then nothing checks the cable against the real place of the drone
     robot_off_path: 0.5      # [m]
     replan_off_path: true     # robot farther than robot_off_path beside its path: A* back onto its own path (2-10 m ahead), the only replan left on (2026-12-28)
@@ -37,17 +37,38 @@
     resume_behind: 0.4       # [m] ... until it is this near
     cable_min: 0.10          # [m] room beside the straight line as measured now; less: both stand still
     # what the map does not know (lidar points and objects)
-    use_obstacles: true
+    use_obstacles: false     # false (2026-12-30): NO stop for obstacles at all (user: test first); true = stop before obstacles
     check_under_flight: false  # "somebody under the way of the drone" (perception objects, not UNKNOWN); off for now
     check_cable_obstacles: false  # cable to things: false = never looked at (no stop "obstacle at the cable" nor "cable is at an obstacle"), 2026-12-28
+    auto_hover: false        # false (2026-12-30): the planner never sends hover/resume; the drone hovers only when the robot leaves AUTONOMOUS
     hover_only_for_obstacles: true  # the planner holds the drone ONLY while the robot stands before an obstacle ahead; false: also for every other stand reason and when the robot is hover_behind behind
     cloud_timeout: 1.0       # [s] without lidar the robot stands still
     obstacle_body: 0.25      # [m] room the body keeps; nearer on the way ahead: stop before it
     obstacle_cable: 0.25     # [m] the same for the cable, seen from above
     obstacle_stop: 0.8       # [m] stop this much before the place where it would get too near (0.4 -> 0.8 2026-12-28: stop farther away)
-    obstacle_body_rear: 1.22 # [m] base_link to the rear of the body with the rear extension (1.43 -> 1.22 2026-12-29), for the obstacle stop only (= self_crop min_x, AEB rear_overhang); plans keep 0.3
+    obstacle_body_rear: 1.76 # [m] base_link to the rear of the body with the rear extension (1.43 -> 1.22 2026-12-29, -> 1.76 2026-12-30), for the obstacle stop only (= self_crop min_x, AEB rear_overhang); plans keep 0.3
+    obstacle_ignore_rear: true  # true (2026-12-30): the obstacle stop looks ahead only (rear 0.3, no "obstacle at the robot"): tether / people behind the robot stopped it for ever
+    cable_ignore: 0.8        # [m] (2026-12-30) points this near the cable seen from above are the tether, not obstacles; 0 = only 0.12 m from the straight line
+    no_wait_start: true      # (2026-12-30) the robot drives at once to where the inspection begins, not waiting for the take off and the drone's way there
+    follow_lead: 0.0         # [m] the robot may be this far ahead of the drone on the flight (0 = never ahead)
+    # the drone found on its flight again (2026-12-30, looser; old values in brackets)
+    follow_ahead: 1.5        # [m] its place on the flight is looked for this far ahead of the last one (1.0); a flight passes places twice: not too much
+    rejoin_after_s: 1.0      # [s] beside its flight this long, then looked for farther on (2.0)
+    rejoin_radius: 1.0       # [m] this near (3D) to a point farther on: it is there (0.4)
+    rejoin_reach: 30.0       # [m] looked for up to this far on (15) ...
+    rejoin_reach_rate: 1.0   # [m/s] ... + this per second it is lost (0.6)
+    rejoin_min_move: 0.10    # [m] it has to move at least this much (0.15)
+    rejoin_direction: 0.3    # cos of the angle between its motion and the flight there, at least (0.7 = 45 deg; 0.3 = 72 deg)
     obstacle_look: 4.0       # [m] of way looked at: from 1 m/s it needs 1.7 m to stop, and obstacle_stop before the thing
     follow_again_s: 3.0      # [s] only with drone_off_stop: the drone beside its flight on a way of its own (state 4/5/7, before the plan begins): planned again from where it is, it flies on; 0 = off (2026-12-29)
+    loose_plan: true         # no proper plan: a LOOSE one instead of none: the flight of the drone put on the floor and moved into the area, the only rule: the body in the area (2026-12-30)
+    always_loose: false      # false (2026-12-30 1a): the full plan (good motion), the loose one only when it fails or takes too long; true: ALWAYS loose
+    plan_time_limit: 8.0     # [s] (5 -> 8 2026-12-30 user) a plan the robot waits for (first part, replan, way around): longer -> the loose plan for that part (2026-12-30)
+    plan_time_limit_ahead: 60.0  # [s] a part planned ahead while the drone flies the one before
+    reach_check: false       # false (2026-12-30 user): the drone may be any distance from the robot in a plan; true: at most 7.5 m (flat)
+    body_min: 0.0            # [m] room of the body to the edge of the area in a plan; 0.0 (2026-12-30 user): touching the edge is fine, out of the area still not (was 0.15)
+    drone_min_check: false   # false (2026-12-30 user): no least distance drone-body (0.9 m) in a plan
+    cable_never_check: false # false (2026-12-30 user): the cable may touch things in a plan (was: never nearer than 0.15 m); it still costs
     # an interruption: the small area of its target, polygon_target.json in data_dir (a target that is not in it: the whole area)
     target_areas: true       # false: off, the whole area always
     target_area_late: 2.0    # [m] of the inspection: inside from its beginning; if there is no such way, at the latest after this much of it; if not even that: refused

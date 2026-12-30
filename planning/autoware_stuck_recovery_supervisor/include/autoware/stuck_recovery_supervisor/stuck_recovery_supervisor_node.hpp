@@ -1049,6 +1049,8 @@ private:
   autoware_active_route_window_msgs::msg::ActiveRouteWindow::ConstSharedPtr active_route_window_{};
   rclcpp::Subscription<autoware_adapi_v1_msgs::msg::RouteState>::SharedPtr sub_route_state_{};
   rclcpp::Subscription<autoware_adapi_v1_msgs::msg::OperationModeState>::SharedPtr sub_op_mode_{};
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_inspection_active_{};
+  bool inspection_active_{false};  // [INSPECTION]
   rclcpp::Subscription<autoware_vehicle_msgs::msg::ControlModeReport>::SharedPtr sub_control_mode_{};
   rclcpp::Subscription<autoware_vehicle_msgs::msg::GearReport>::SharedPtr sub_gear_{};
   rclcpp::Subscription<autoware_internal_planning_msgs::msg::Scenario>::SharedPtr sub_scenario_{};
