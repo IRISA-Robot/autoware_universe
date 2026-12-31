@@ -3443,6 +3443,11 @@ private:
         s = q[i].s + e * l;
       }
     }
+    // Two ways joined at the end of a leg can be up to 0.3 m apart sideways: abreast of the end or past
+    // it is there, else the robot never gets the last bit and stands for ever (2027-01-01 balok3_belakang -> balok6).
+    const auto & z = q.back();
+    const double ahead = plan_->legs[leg_].gear * ((z.x - robot_->x) * std::cos(robot_->yaw) + (z.y - robot_->y) * std::sin(robot_->yaw));
+    if (z.s - s < 0.35 && ahead < 0.02 && std::hypot(z.x - robot_->x, z.y - robot_->y) < 0.5) s = z.s;
     robot_s_ = s;
     return best;
   }
