@@ -16,6 +16,7 @@ struct TrailParam
 {
   double distance = 2.5;  // [m] middle of the body to the drone, seen from above
   double w_gear = 25.;    // a gear change; the plan of an inspection has 40
+  double los = .15;       // part of the cost of the angle roller-drone (Param::los)
   int most = 90;          // samples (steps of the robot) at most
 };
 
@@ -55,6 +56,9 @@ inline std::vector<Step> trail_plan(
   p.w_behind = 0;
   p.w_gear = t.w_gear;
   p.drone_min = -1e9;
+  // the drone is taken to stand still here: turning for its angle of this moment would be turning back a moment later
+  p.w_los *= t.los;
+  p.w_los_out *= t.los;
   p.cable_never = -1e9;
   Drone d = drone;
   d.v = .3;

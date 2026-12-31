@@ -55,6 +55,13 @@ struct Param
   double step = .4, turn = .4, speed = .5;                 // [m], [rad] per step at full lock (radius 1.0 m), [m/s]
   double w_reverse = 1., w_gear = 40., w_gear_low = 2., w_steer = .15, w_body = 3., w_cable = 2., w_dist = 2.5, w_sag = 1.5, w_blocked = 40., w_side = 1.5, w_behind = 6., w_lane = 5., side_slack = .6;  // [rad] free to either side
   bool straight = false;                                   // walls and beams: the robot drives on one straight line beside the flight (2026-12-31)
+  // The roller is low, at the rear: the line from it to the drone should not go over the robot's own body. Angle of the drone seen from the roller,
+  // 0: straight behind the robot, 90 deg: beside it, more: over the body (2026-12-31, from the branch feat/jelek-inspeksi-los).
+  bool los = false;                                        // false: not looked at
+  double los_like = 1.2, los_most = 1.5;                   // [rad] free up to here; the body is in the way
+  double w_los = 6., w_los_out = 12.;                      // per sample: [1/rad^2] beyond los_like, [1/rad] beyond los_most
+  double w_sharp = 0.;                                     // per step at full lock, with the square of the steering: a slight bend costs little, the tightest one a lot
+  double lag_most = 4.5;                                  // [m] so far from the drone a path is still all right (faults)
   int min_leg = 2;                                         // steps before the gear may change again: the wheels do not start for less than 0.5 m
   double beam = 100., reach = 7.5, cell = .2; int headings = 24;
   bool ignore_cable = false;
@@ -64,6 +71,18 @@ struct Param
 class Planner
 {
 public:
+  /// [rad] of the drone seen from the roller, 0: straight behind the robot. over: it is right above the roller, no angle.
+  static double los_angle(const Param & p, double x, double y, double a, const Drone & d, bool * over = nullptr)
+  {
+    const double dx = d.x - (x - p.drum_back * std::cos(a)), dy = d.y - (y - p.drum_back * std::sin(a)); if (over) *over = std::hypot(dx, dy) < .3;
+    return std::remainder(std::atan2(dy, dx) - a - M_PI, 2 * M_PI);
+  }
+  double los_cost(const double x, const double y, const double a, const Drone & d) const
+  {
+    if (!p_.los) return 0.;
+    bool over = false; const double u = std::abs(los_angle(p_, x, y, a, d, &over)); if (over) return 0.;
+    return p_.w_los * std::pow(std::clamp(u - p_.los_like, 0., p_.los_most - p_.los_like), 2) + (u > p_.los_most ? p_.w_los_out * (u - p_.los_most + .2) : 0.);
+  }
   Planner(const Grid2 & floor, const Grid3 & space, const Param & p, const Lanes * lanes = nullptr) : f_(floor), s_(space), p_(p), lanes_(lanes) {}
 
   // The small area of the target (target_area.hpp, [m] to its edge, negative outside): the body stays inside it from `late` metres
@@ -111,6 +130,7 @@ public:
   }
   /// One straight line beside the straight flight of a wall or a beam. Without it the robot came nearer between the pillars and swerved round each of them.
   struct Rail { bool on = false; double x = 0, y = 0, a = 0, lo = 0, hi = 0; size_t from = 0; } rail;
+  double nose = NAN, w_nose = 40;  // [rad] along the line the nose is to point this way (away from the big thing in the middle: the drone comes nearer to it than the robot), NAN: either way
   double w_rail = 40;  // 8: near the drone was still liked better than on the line
   void find_rail(const std::vector<Drone> & D, const size_t begin)
   {
@@ -151,7 +171,8 @@ public:
   double rail_cost(const double x, const double y, double a, const size_t k) const
   {
     if (!rail.on || k < rail.from || k >= rail_to_) return 0.;
-    double b; const double d = off_rail(x, y, a, b); return w_rail * (std::min(d, 1.5) + .5 * std::abs(a));
+    const double wrong = std::isnan(nose) ? 0. : w_nose * .5 * (1. - std::cos(a - nose));
+    double b; const double d = off_rail(x, y, a, b); return w_rail * (std::min(d, 1.5) + .5 * std::abs(a)) + wrong;
   }
   double late = 0, approach = 3, w_outside = 1;
   /// Where the inspection begins in the flight that is planned next.
@@ -241,11 +262,13 @@ public:
   /// [m] by which it ends beside the goal or lags behind the drone, beyond what is all right.
   double faults(const std::vector<Step> & r, const std::vector<Drone> & D, const std::vector<double> & goal) const
   {
+    if (r.empty()) return 1e9;
+    const double at_first = std::hypot(D[std::max(r[0].k, 0)].x - r[0].x, D[std::max(r[0].k, 0)].y - r[0].y) + .3;  // as far as it is already when it begins (the drone beyond the big thing in the middle) is no fault of the path
     double lag = 0, miss = 0; for (const auto & e : r) { const auto & d = D[std::max(e.k, 0)]; lag = std::max(lag, std::hypot(d.x - e.x, d.y - e.y)); }
     if (goal.size() >= 3) {
       const auto & e = r.back(); const auto off = [&](const std::vector<double> & g) { return std::hypot(e.x - g[0], e.y - g[1]) + std::max(0., std::abs(std::remainder(e.yaw - g[2], 2 * M_PI)) - (goal.size() > 3 ? .3 : .6)); };
       miss = goal.size() > 3 ? off(goal) : std::min(off(goal), off(turned(goal))); }
-    return std::max(0., miss - .4) + (stand.empty() ? std::max(0., lag - std::max(4.5, rail_far_)) : 0.);
+    return std::max(0., miss - .4) + (stand.empty() ? std::max(0., lag - std::max({p_.lag_most, rail_far_, at_first})) : 0.);
   }
   std::vector<Step> search(const std::vector<Drone> & D, const std::vector<double> & start, const std::vector<double> & goal)
   {
@@ -282,6 +305,8 @@ public:
       const double l = (p_.front - p_.rear) / 2, x = n.x + l * std::cos(n.a), y = n.y + l * std::sin(n.a); double m = 1.5;
       for (size_t i = k > 16 ? k - 16 : 0; i <= k; ++i) m = std::min(m, std::hypot(D[i].x - x, D[i].y - y));
       return p_.w_behind * std::max(0., m - .1); };
+    const auto sight = [&](const Node & n, size_t k) { return stand.size() >= 3 && k >= stand_from ? 0. : los_cost(n.x, n.y, n.a, D[k + 1]); };   // where it stands at a pillar the place is chosen already
+    const auto steer = [&](const double w) { return p_.w_steer * std::abs(w) + p_.w_sharp * std::pow(w / p_.turn, 2); };
     const auto waits = [&](const Node & n, size_t k) { return k <= below && below > 0 && std::hypot(n.x - start[0], n.y - start[1]) < 1e-3; };
     for (size_t k = 0; k + 1 < D.size(); ++k) {
       if (stop && *stop) throw std::runtime_error("not needed");
@@ -292,7 +317,7 @@ public:
       const auto place = [&](Node n, double c) {       // cost of being there while the drone goes from k to k + 1
         double e = 0; const bool alone = stand_alone && k >= stand_alone; const double least = waits(n, k) ? -1. : k < 5 ? beside : p_.drone_min; if (!near(n, D[k], e, least) || !near(n, D[k + 1], e, least)) return false;
         if (alone) e = 0;
-        e += stand_cost(n.x, n.y, n.a, k) + rail_cost(n.x, n.y, n.a, k);
+        e += stand_cost(n.x, n.y, n.a, k) + rail_cost(n.x, n.y, n.a, k) + sight(n, k);
         if (keep && k + 1 >= soft_) { const double o = inside(*keep, p_, n.x, n.y, n.a); if (o < 0) { if (k + 1 >= hard_) return false; e += w_outside * std::min(-o, 3.); } }
         const double r = p_.ignore_cable || alone ? 9. : std::min(look(n, D, k, 0), look(n, D, k + 1, 1)); if (r < (k < 5 ? begin : p_.cable_never)) return false; c += e + behind(n, k) + (r < p_.cable_min ? p_.w_blocked : p_.w_cable * std::max(0., p_.cable_like - r)) + (p_.ignore_cable || alone ? 0. : p_.w_sag * hang(n, D, k + 1)); if (things && body(n.x, n.y, n.a) < p_.body_min) c += outside * p_.step; n.k = k + 1; return put(n, c, next); };
       for (const auto & c : now) { if (c.c > best + p_.beam) continue; Node n = pool_[c.n]; n.from = c.n; place(n, c.c); }
@@ -303,7 +328,7 @@ public:
         for (const auto & c : F) {
           if (c.c > low + p_.beam) continue;
           const Node n = pool_[c.n];
-          const double was = rail_cost(n.x, n.y, n.a, k);
+          const double was = rail_cost(n.x, n.y, n.a, k) + sight(n, k);
           for (int g : {1, -1}) for (int t = -2; t <= 3; ++t) {
             if (g != n.g && n.run < p_.min_leg) continue;
             double w = t * p_.turn / 2;
@@ -313,7 +338,7 @@ public:
               if (std::cos(n.a - rail.a) < 0) b = -b;       // beside it, seen in the way it looks
               w = std::clamp(-e - g * std::clamp(.8 * b, -.35, .35), -p_.turn, p_.turn); }
             const double m = n.a + w / 2; Node q{float(n.x + g * p_.step * std::cos(m)), float(n.y + g * p_.step * std::sin(m)), float(std::remainder(n.a + w, 2 * M_PI)), c.n, 0, int8_t(g), int8_t(g == n.g ? std::min(n.run + 1, 9) : 1)};
-            const double plain = p_.step * (g > 0 ? 1. : p_.w_reverse) + (g != n.g ? p_.w_gear : 0.) + p_.w_steer * std::abs(w);      // it costs at least this
+            const double plain = p_.step * (g > 0 ? 1. : p_.w_reverse) + (g != n.g ? p_.w_gear : 0.) + steer(w);      // it costs at least this
             { const long i = index(q); if (i < 0 || (slot[i] >= 0 && next[slot[i]].c <= c.c + plain - (stand.size() >= 3 && k >= stand_from ? 1.5 * w_stand * p_.step * 2 : 0.) - was)) continue; }      // there is a cheaper one already
             const double r = std::min(body(q.x, q.y, q.a), body((n.x + q.x) / 2, (n.y + q.y) / 2, m));
             if (r < p_.body_min && r < body(n.x, n.y, n.a) + .02) {      // too near the edge: only away from it
@@ -321,7 +346,7 @@ public:
               if (!things || r < out_most || (r < -.05 && body(n.x, n.y, n.a) >= 0)) continue;
               const double b = std::min(body_things(q.x, q.y, q.a), body_things((n.x + q.x) / 2, (n.y + q.y) / 2, m)); if (b < .05 && b < body_things(n.x, n.y, n.a) + .02) continue;
             }
-            place(q, c.c - stand_cost(n.x, n.y, n.a, k) - was + p_.step * ((g > 0 ? 1. : p_.w_reverse) + p_.w_body * std::max(0., p_.body_like - r) + (lanes_ ? p_.w_lane * lanes_->off(q.x, q.y, q.a) : 0.)) + (g != n.g ? p_.w_gear : 0.) + p_.w_steer * std::abs(w));
+            place(q, c.c - stand_cost(n.x, n.y, n.a, k) - was + p_.step * ((g > 0 ? 1. : p_.w_reverse) + p_.w_body * std::max(0., p_.body_like - r) + (lanes_ ? p_.w_lane * lanes_->off(q.x, q.y, q.a) : 0.)) + (g != n.g ? p_.w_gear : 0.) + steer(w));
           }
         }
       }

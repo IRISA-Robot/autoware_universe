@@ -71,7 +71,15 @@
     cable_never_check: false # false (2026-12-30 user): the cable may touch things in a plan (was: never nearer than 0.15 m); it still costs
     # the drone on its way to a target (take off, interruption, back) flies a way of its own: the robot follows where it really is
     stand_at_targets: true   # (2026-12-31 user) pillars: true = the robot stands in one place per pillar (diam.txt in data_dir); false = it goes round with the drone
+    nose_cost: 120.0         # (2026-12-31 user) parts in arah.txt of data_dir: along these beams the nose points away from the big thing in the middle; no such file = either way
     straight_beams: true     # (2026-12-31 user) walls and beams: the robot drives on one straight line beside the drone; false = old: nearer between the pillars, a swerve round each
+    lag_most: 10.0           # [m] (2026-12-31 user, was 4.5) robot - drone, seen from above: farther than this is a fault of a plan (route okano1.5 begins balok 3-4 at 6.7 m)
+    los: true                # (2026-12-31 user) true: the robot places itself so that the line from the roller (low, at the rear) to the drone does not go over its own body; false: not looked at
+    los_like: 1.2            # [rad] of the drone from straight behind the robot, free of cost up to here; from 1.57 on the body is in the way
+    los_cost: 6.0            # beyond that. Higher: less in the way, but it leaves the straight line at the beams
+    los_cost_out: 12.0       # with the body in the way
+    los_gear_cost: 8.0       # (2026-12-31 user, only with los) a change between forward and back: cheap (without los 40)
+    los_sharp_cost: 30.0     # ... per 0.4 m at the tightest turn, with the square of the steering: slight bends cheap, sharp ones dear (the steering of the robot does not like them)
     trail: true              # false: old, a way of the drone is guessed and the robot drives to where the inspection begins
     trail_distance: 2.5      # [m] middle of the robot to the drone, seen from above
     trail_speed: 1.0         # [m/s] at most, while it follows (slower when near)

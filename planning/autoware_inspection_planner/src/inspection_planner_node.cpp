@@ -37,6 +37,7 @@
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 
 #include <lanelet2_core/LaneletMap.h>
 #include <tf2/LinearMath/Transform.h>
@@ -171,6 +172,18 @@ public:
     robot_param_.min_leg = declare_parameter<int>("min_leg_steps", robot_param_.min_leg);
     // 2026-12-30 (operator): no farthest distance robot-drone, no margin of the body to the edge
     robot_param_.straight = declare_parameter<bool>("straight_beams", true);
+    // the line from the roller (low, at the rear) to the drone is kept off the robot's own body
+    robot_param_.los = declare_parameter<bool>("los", false);
+    robot_param_.los_like = declare_parameter<double>("los_like", robot_param_.los_like);
+    robot_param_.w_los = declare_parameter<double>("los_cost", robot_param_.w_los);
+    robot_param_.w_los_out = declare_parameter<double>("los_cost_out", robot_param_.w_los_out);
+    robot_param_.lag_most = declare_parameter<double>("lag_most", 10.0);
+    const double gear = declare_parameter<double>("los_gear_cost", 8.0), sharp = declare_parameter<double>("los_sharp_cost", 30.0);
+    if (robot_param_.los) {  // to turn the roller to the drone it goes forward and back with slight bends, not round in a K-turn
+      robot_param_.w_gear = robot_param_.w_gear_low = trail_param_.w_gear = gear;
+      robot_param_.w_sharp = sharp;
+      robot_param_.beam = std::max(robot_param_.beam, 250.0);
+    }
     robot_param_.reach_check = declare_parameter<bool>("reach_check", false);
     robot_param_.body_min = declare_parameter<double>("body_min", 0.0);
     // 2026-12-30 (user): the robot may come as near the drone as it likes / the cable as near things as it likes
@@ -234,6 +247,7 @@ public:
     get("trail_again_s", again_s_);
     get("wrap_most", wrap_most_);
     use_stands_ = declare_parameter<bool>("stand_at_targets", true);
+    nose_cost_ = declare_parameter<double>("nose_cost", 120.0);
     get("trail_distance", trail_param_.distance);
     get("trail_speed", trail_speed_);
     get("trail_every", trail_every_);
@@ -255,6 +269,7 @@ public:
     if (use_target_areas_) {
       load_pillars();
       load_stands();
+      load_noses();
       areas_ = cable::load_target_areas(dir_ + "/polygon_target.json");
       RCLCPP_INFO(get_logger(), "%zu targets with a small area of their own", areas_.size());
     }
@@ -281,6 +296,7 @@ public:
     pub_path_ = create_publisher<nav_msgs::msg::Path>("~/output/path", latched);
     pub_area_ = create_publisher<nav_msgs::msg::Path>("~/output/target_area", latched);
     pub_status_ = create_publisher<std_msgs::msg::String>("~/output/status", 1);
+    pub_markers_ = create_publisher<visualization_msgs::msg::MarkerArray>("~/output/markers", 1);
     factor_ = std::make_unique<planning_factor_interface::PlanningFactorInterface>(
       this, "inspection_planner");
     pub_command_ = create_publisher<std_msgs::msg::String>("/follow/drone_last_command", latched);
@@ -812,6 +828,7 @@ private:
       cable::Transfer t;
       const auto recorded = load_recorded(target, piece);
       planner.keep = area_of(target, piece);
+      set_nose(planner, piece);
       planner.approach = area_approach_;
       double most = 1.5;  // [m] the robot may lag more than it likes (pilar7 to balok4_belakang needs 1.1: the drone passes pilar4, where the robot has no room)
       std::vector<cable::Drone> lead;
@@ -1374,6 +1391,7 @@ private:
       cable::Planner planner(floor, space, robot_param_, &lanes_);
       back_inside(planner, robot);
       planner.keep = area_of(old.target, old.piece);
+      set_nose(planner, old.piece);
       planner.approach = area_approach_;
       p.late = planner.late = area_late_;
       const size_t b = std::lower_bound(old.s.begin(), old.s.end(), old.begin) - old.s.begin();
@@ -1678,6 +1696,62 @@ private:
     std::string problem;
   };
 
+  /// For RViz: the line from the roller to the drone, green: free of the body, yellow: nearly, red: the body is in the way; and where the drone may be.
+  void publish_markers()
+  {
+    if (now_s() - t_markers_ < 0.2 || !fresh_robot() || !fresh_drone()) return;
+    t_markers_ = now_s();
+    visualization_msgs::msg::MarkerArray a;
+    const auto add = [&](const int id, const int type) -> visualization_msgs::msg::Marker & {
+      visualization_msgs::msg::Marker m;
+      m.header.frame_id = "map";
+      m.header.stamp = now();
+      m.ns = "los";
+      m.id = id;
+      m.type = type;
+      m.pose.orientation.w = 1.0;
+      m.scale.x = m.scale.y = m.scale.z = 1.0;
+      m.color.a = 1.0F;
+      m.lifetime = rclcpp::Duration::from_seconds(1.0);
+      a.markers.push_back(m);
+      return a.markers.back();
+    };
+    const auto at = [](const double x, const double y, const double z) {
+      geometry_msgs::msg::Point p;
+      p.x = x;
+      p.y = y;
+      p.z = z;
+      return p;
+    };
+    const auto & c = robot_param_;
+    constexpr double ROLLER_Z = 0.3;
+    const double x = robot_->x - c.drum_back * std::cos(robot_->yaw), y = robot_->y - c.drum_back * std::sin(robot_->yaw);
+    const double turn = cable::Planner::los_angle(c, robot_->x, robot_->y, robot_->yaw, *drone_), off = std::abs(turn);
+    const float red = off > c.los_like ? 1.0F : 0.1F, green = off > M_PI_2 ? 0.1F : 0.8F;
+    using M = visualization_msgs::msg::Marker;
+    auto & fan = add(0, M::TRIANGLE_LIST);
+    fan.color.r = red;
+    fan.color.g = green;
+    fan.color.a = 0.25F;
+    for (int i = -9; i < 9; ++i) {
+      const double u = robot_->yaw + M_PI + M_PI_2 * i / 9.0, w = robot_->yaw + M_PI + M_PI_2 * (i + 1) / 9.0;
+      fan.points.push_back(at(x, y, ground_z_ + 0.05));
+      fan.points.push_back(at(x + 3.0 * std::cos(u), y + 3.0 * std::sin(u), ground_z_ + 0.05));
+      fan.points.push_back(at(x + 3.0 * std::cos(w), y + 3.0 * std::sin(w), ground_z_ + 0.05));
+    }
+    auto & line = add(1, M::LINE_STRIP);
+    line.scale.x = 0.04;
+    line.color.r = red;
+    line.color.g = green;
+    line.points = {at(x, y, ground_z_ + ROLLER_Z), at(drone_->x, drone_->y, drone_->z)};
+    auto & text = add(2, M::TEXT_VIEW_FACING);
+    text.scale.z = 0.35;
+    text.color.r = text.color.g = text.color.b = 1.0F;
+    text.pose.position = at(robot_->x, robot_->y, ground_z_ + 2.0);
+    text.text = std::to_string(static_cast<int>(std::lround(turn * 180.0 / M_PI))) + " deg";
+    pub_markers_->publish(a);
+  }
+
   // ---- the cable round the pillars. The straight line robot-drone knows nothing of how it came to be there: here the
   // angle the drone has gone round each pillar less that of the robot. 0: same side; 180 deg: the line goes through it; more: wound.
   struct Pillar
@@ -1702,6 +1776,28 @@ private:
     std::string name;
     for (double x, y, yaw; use_stands_ && in >> name >> x >> y >> yaw;) stands_[name] = {x, y, yaw};
     if (!stands_.empty()) RCLCPP_INFO(get_logger(), "%zu targets where the robot stands in one place", stands_.size());
+  }
+
+  // ---- parts along which the nose is to point one way (arah.txt in data_dir: "PART degrees"): away from the big thing in the
+  // middle, the roller to it, because the drone flies nearer to it than the robot can drive.
+  std::map<std::string, double> noses_;
+  double nose_cost_{120.0};
+
+  void load_noses()
+  {
+    noses_.clear();
+    std::ifstream in(dir_ + "/arah.txt");
+    std::string name;
+    for (double yaw; in >> name >> yaw;) noses_[name] = yaw * M_PI / 180.0;
+    if (!noses_.empty()) RCLCPP_INFO(get_logger(), "%zu parts along which the nose has a direction", noses_.size());
+  }
+
+  void set_nose(cable::Planner & planner, const std::string & piece) const
+  {
+    const auto a = noses_.find(piece);
+    if (a == noses_.end()) return;
+    planner.nose = a->second;
+    planner.w_nose = nose_cost_;
   }
 
   /// Empty: it moves along with the drone.
@@ -2076,6 +2172,7 @@ private:
         cable::Planner planner(floor_, space_, c, &lanes_);
         planner.deadline = t_end;
         planner.keep = small;
+        set_nose(planner, q.piece);
         planner.approach = area_approach_;
         p.late = planner.late = tries[k].late;
         back_inside(planner, robot);
@@ -2914,6 +3011,7 @@ private:
     std_msgs::msg::String m;
     m.data = text;
     pub_status_->publish(m);
+    publish_markers();
     if (end_of_part && auto_ && !pending_.valid()) next_part();
   }
 
@@ -3147,6 +3245,8 @@ private:
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pub_active_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_flight_, pub_path_, pub_area_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_status_;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_markers_;
+  double t_markers_{0.0};
   std::unique_ptr<planning_factor_interface::PlanningFactorInterface> factor_;
   rclcpp::Client<DroneCommand>::SharedPtr cli_drone_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_command_;
