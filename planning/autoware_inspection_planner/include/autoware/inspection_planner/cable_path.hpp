@@ -11,6 +11,7 @@
 #include <fstream>
 #include <cstdint>
 #include <limits>
+#include <queue>
 #include <stdexcept>
 #include <vector>
 
@@ -53,6 +54,7 @@ struct Param
   double drone_min = .9, dist_like = 1.3;                  // [m] drone to body: never nearer; to the middle of the body: liked at most
   double step = .4, turn = .4, speed = .5;                 // [m], [rad] per step at full lock (radius 1.0 m), [m/s]
   double w_reverse = 1., w_gear = 40., w_gear_low = 2., w_steer = .15, w_body = 3., w_cable = 2., w_dist = 2.5, w_sag = 1.5, w_blocked = 40., w_side = 1.5, w_behind = 6., w_lane = 5., side_slack = .6;  // [rad] free to either side
+  bool straight = false;                                   // walls and beams: the robot drives on one straight line beside the flight (2026-12-31)
   int min_leg = 2;                                         // steps before the gear may change again: the wheels do not start for less than 0.5 m
   double beam = 100., reach = 7.5, cell = .2; int headings = 24;
   bool ignore_cable = false;
@@ -67,11 +69,96 @@ public:
   // The small area of the target (target_area.hpp, [m] to its edge, negative outside): the body stays inside it from `late` metres
   // after the inspection began; on the last `approach` metres before that it costs something to be outside. nullptr: none
   const Grid2 * keep = nullptr;
+  /// {x, y, yaw}: one place for the whole inspection (a pillar the drone does not fly all the way round): the robot goes there as soon as it can and stays.
+  std::vector<double> stand; double w_stand = 12;
+  /// For the whole part, also while the drone is on its way there: how far the drone is counts no more.
+  void stand_at(const std::vector<double> & place)
+  {
+    stand = place;
+    if (stand.size() < 3) return;
+    p_.reach_check = false; p_.w_dist = p_.w_behind = p_.w_side = 0; p_.reach = std::max(p_.reach, 9.); p_.beam = std::max(p_.beam, 250.);
+    // [m] of way over the floor to it from everywhere: straight, a pillar in between holds the robot for ever
+    way_.assign(size_t(f_.nx) * f_.ny, 1e9F); using Q = std::pair<float, int>; std::priority_queue<Q, std::vector<Q>, std::greater<Q>> q;
+    const int i = std::floor((stand[0] - f_.x0) / f_.res), j = std::floor((stand[1] - f_.y0) / f_.res); if (i < 0 || j < 0 || i >= f_.nx || j >= f_.ny) { way_.clear(); return; }
+    way_[size_t(j) * f_.nx + i] = 0; q.push({0.F, j * f_.nx + i});
+    while (!q.empty()) {
+      const auto [d, n] = q.top(); q.pop(); if (d > way_[n]) continue; const int a = n % f_.nx, b = n / f_.nx;
+      for (int u = -1; u <= 1; ++u) for (int v = -1; v <= 1; ++v) {
+        const int x = a + u, y = b + v; if (x < 0 || y < 0 || x >= f_.nx || y >= f_.ny) continue; const size_t o = size_t(y) * f_.nx + x; if (f_.d[o] <= 0) continue;
+        const float c = d + float(f_.res * std::hypot(u, v) * (f_.d[o] < p_.half ? 4 : 1)); if (c < way_[o] - 1e-4F) { way_[o] = c; q.push({c, int(o)}); } }
+    }
+  }
+  void beam(const double b) { p_.beam = b; }
+  /// The place counts only from sample `from` on: before it the robot follows the drone as always. From `alone` on nothing else counts (it stands, the drone flies round).
+  size_t stand_from = 0, stand_alone = 0;
+  void stand_after(const std::vector<double> & place, const size_t from, const size_t alone)
+  {
+    const Param own = p_; stand_at(place); p_ = own; stand_from = from; stand_alone = alone;
+  }
+  /// Of one sample there. A step within the same sample takes back that of where it came from: counted twice, standing far away was cheaper than going.
+  double stand_cost(const double x, const double y, const double a, const size_t k) const
+  {
+    if (stand.size() < 3 || k < stand_from) return 0.;
+    const double far = to_stand(x, y, a);
+    return w_stand * (std::min(far, 1.) + .5 * std::max(0., far - 1.));
+  }
+  /// [m] of way to it, and near it also how far it is turned from it.
+  double to_stand(const double x, const double y, const double a) const
+  {
+    double d = std::hypot(x - stand[0], y - stand[1]); const int i = std::floor((x - f_.x0) / f_.res), j = std::floor((y - f_.y0) / f_.res);
+    if (d > .5 && !way_.empty() && i >= 0 && j >= 0 && i < f_.nx && j < f_.ny) d = std::min(way_[size_t(j) * f_.nx + i], float(d + 30.));
+    return d + std::abs(std::remainder(a - stand[2], 2 * M_PI)) * std::clamp(1.5 - d / 3, 0., 1.);
+  }
+  /// One straight line beside the straight flight of a wall or a beam. Without it the robot came nearer between the pillars and swerved round each of them.
+  struct Rail { bool on = false; double x = 0, y = 0, a = 0, lo = 0, hi = 0; size_t from = 0; } rail;
+  double w_rail = 40;  // 8: near the drone was still liked better than on the line
+  void find_rail(const std::vector<Drone> & D, const size_t begin)
+  {
+    rail = {}; if (!p_.straight || begin + 8 > D.size()) return;
+    double mx = 0, my = 0, xx = 0, yy = 0, xy = 0; const double n = D.size() - begin;
+    for (size_t i = begin; i < D.size(); ++i) { mx += D[i].x / n; my += D[i].y / n; }
+    for (size_t i = begin; i < D.size(); ++i) { const double u = D[i].x - mx, v = D[i].y - my; xx += u * u / n; yy += v * v / n; xy += u * v / n; }
+    const double a = .5 * std::atan2(2 * xy, xx - yy), c = std::cos(a), s = std::sin(a); double lo = 1e9, hi = -1e9, wide = 0;
+    for (size_t i = begin; i < D.size(); ++i) { const double u = D[i].x - mx, v = D[i].y - my; lo = std::min(lo, u * c + v * s); hi = std::max(hi, u * c + v * s); wide += std::pow(v * c - u * s, 2) / n; }
+    if (hi - lo < 4. || std::sqrt(wide) > .4) return;      // a pillar
+    double best = 1e9; const double dl = .2;
+    for (int o = -80; o <= 80; ++o) {
+      const double off = o * .05; if (std::abs(off) < .8) continue;
+      double run = 0, most = 0, end = 0;      // the longest piece of the line with room for the body
+      for (double l = lo; l <= hi; l += dl) {
+        const double x = mx + l * c - off * s, y = my + l * s + off * c; const bool out = x < f_.x0 || y < f_.y0 || x >= f_.x0 + f_.nx * f_.res || y >= f_.y0 + f_.ny * f_.res;
+        const bool ok = !out && body(x, y, a) > p_.body_min + .05 && body(x, y, a + M_PI) > p_.body_min + .05 && (!keep || (inside(*keep, p_, x, y, a) > 0 && inside(*keep, p_, x, y, a + M_PI) > 0));
+        run = ok ? run + dl : 0; if (run > most) { most = run; end = l; } }
+      if (most < .5 * (hi - lo)) continue;
+      double bad = 0, side = 0; int m = 0;
+      for (size_t i = begin; i < D.size(); i += 4) {
+        const double u = D[i].x - mx, v = D[i].y - my, l = std::clamp(u * c + v * s, end - most + dl, end), x = mx + l * c - off * s, y = my + l * s + off * c; ++m; if (line(x, y, D[i]) < p_.cable_min) ++bad;
+        if (!std::isnan(D[i].out)) side += std::max(0., std::abs(std::remainder(std::atan2(y - D[i].y, x - D[i].x) - D[i].out, 2 * M_PI)) - p_.side_slack); }
+      const double cost = std::abs(off) + 6 * bad / m + 4 * side / m + 2 * (hi - lo - most) / (hi - lo) * 4;
+      if (cost < best) { best = cost; rail = {true, mx - off * s, my + off * c, a, end - most + dl, end, begin}; }
+    }
+    for (double l = 0; rail.on && rail.from > 0 && l < 3.; --rail.from) l += std::hypot(D[rail.from].x - D[rail.from - 1].x, D[rail.from].y - D[rail.from - 1].y);
+    rail_to_ = D.size(); rail_far_ = 0;
+    size_t i = begin; for (double l = 0; i > 0 && l < 6.; --i) l += std::hypot(D[i].x - D[i - 1].x, D[i].y - D[i - 1].y);
+    for (; rail.on && i < D.size(); ++i) { double t = rail.a, b; rail_far_ = std::max(rail_far_, off_rail(D[i].x, D[i].y, t, b) + .5); }
+  }
+  /// [m] beside the line (or beyond its ends) and [rad] turned to it, either way round.
+  double off_rail(const double x, const double y, double & turned_by, double & beside) const
+  {
+    const double c = std::cos(rail.a), s = std::sin(rail.a), l = (x - rail.x) * c + (y - rail.y) * s; beside = (y - rail.y) * c - (x - rail.x) * s;
+    turned_by = std::remainder(turned_by - rail.a, M_PI); return std::hypot(beside, std::max({0., rail.lo - l, l - rail.hi}));
+  }
+  double rail_cost(const double x, const double y, double a, const size_t k) const
+  {
+    if (!rail.on || k < rail.from || k >= rail_to_) return 0.;
+    double b; const double d = off_rail(x, y, a, b); return w_rail * (std::min(d, 1.5) + .5 * std::abs(a));
+  }
   double late = 0, approach = 3, w_outside = 1;
   /// Where the inspection begins in the flight that is planned next.
   void inspection(const std::vector<Drone> & D, size_t begin)
   {
     if (D.empty()) return;
+    find_rail(D, begin);
     const auto far = [&D](size_t a, size_t b) { return std::hypot(D[a].x - D[b].x, D[a].y - D[b].y, D[a].z - D[b].z); };
     soft_ = hard_ = std::min(begin, D.size() - 1);
     for (double l = 0; soft_ > 0 && (l += far(soft_ - 1, soft_)) < approach; ) --soft_;
@@ -158,11 +245,12 @@ public:
     if (goal.size() >= 3) {
       const auto & e = r.back(); const auto off = [&](const std::vector<double> & g) { return std::hypot(e.x - g[0], e.y - g[1]) + std::max(0., std::abs(std::remainder(e.yaw - g[2], 2 * M_PI)) - (goal.size() > 3 ? .3 : .6)); };
       miss = goal.size() > 3 ? off(goal) : std::min(off(goal), off(turned(goal))); }
-    return std::max(0., miss - .4) + std::max(0., lag - 4.5);
+    return std::max(0., miss - .4) + (stand.empty() ? std::max(0., lag - std::max(4.5, rail_far_)) : 0.);
   }
   std::vector<Step> search(const std::vector<Drone> & D, const std::vector<double> & start, const std::vector<double> & goal)
   {
     double x1 = -1e9, y1 = -1e9; x0_ = y0_ = 1e9;
+    if (rail.on && start.size() == 3) { double a = start[2], b; if (off_rail(start[0], start[1], a, b) < 1.5) rail.from = 0; }      // it stands there already: it does not go to meet the drone
     for (const auto & d : D) { x0_ = std::min(x0_, d.x); y0_ = std::min(y0_, d.y); x1 = std::max(x1, d.x); y1 = std::max(y1, d.y); }
     x0_ -= p_.reach; y0_ -= p_.reach; nx_ = (x1 + p_.reach - x0_) / p_.cell + 1; ny_ = (y1 + p_.reach - y0_) / p_.cell + 1;
     const size_t N = size_t(nx_) * ny_ * p_.headings * 2; pool_.clear(); std::vector<Cell> now, next; std::vector<int> slot(N, -1), used; line_[0].assign(size_t(nx_) * ny_, -1.F); line_[1] = line_[0]; sag_[0] = sag_[1] = line_[0];
@@ -202,9 +290,11 @@ public:
       const int steps = std::max(1, int(p_.speed * ds / D[k].v / p_.step + .3)); next.clear(); if (k) { std::swap(line_[0], line_[1]); std::swap(sag_[0], sag_[1]); } else line_[0].assign(line_[0].size(), -1.F); line_[1].assign(line_[1].size(), -1.F); sag_[1].assign(sag_[1].size(), -1.F);
       float best = 1e9; for (const auto & c : now) best = std::min(best, c.c);
       const auto place = [&](Node n, double c) {       // cost of being there while the drone goes from k to k + 1
-        double e = 0; const double least = waits(n, k) ? -1. : k < 5 ? beside : p_.drone_min; if (!near(n, D[k], e, least) || !near(n, D[k + 1], e, least)) return false;
+        double e = 0; const bool alone = stand_alone && k >= stand_alone; const double least = waits(n, k) ? -1. : k < 5 ? beside : p_.drone_min; if (!near(n, D[k], e, least) || !near(n, D[k + 1], e, least)) return false;
+        if (alone) e = 0;
+        e += stand_cost(n.x, n.y, n.a, k) + rail_cost(n.x, n.y, n.a, k);
         if (keep && k + 1 >= soft_) { const double o = inside(*keep, p_, n.x, n.y, n.a); if (o < 0) { if (k + 1 >= hard_) return false; e += w_outside * std::min(-o, 3.); } }
-        const double r = p_.ignore_cable ? 9. : std::min(look(n, D, k, 0), look(n, D, k + 1, 1)); if (r < (k < 5 ? begin : p_.cable_never)) return false; c += e + behind(n, k) + (r < p_.cable_min ? p_.w_blocked : p_.w_cable * std::max(0., p_.cable_like - r)) + (p_.ignore_cable ? 0. : p_.w_sag * hang(n, D, k + 1)); if (things && body(n.x, n.y, n.a) < p_.body_min) c += outside * p_.step; n.k = k + 1; return put(n, c, next); };
+        const double r = p_.ignore_cable || alone ? 9. : std::min(look(n, D, k, 0), look(n, D, k + 1, 1)); if (r < (k < 5 ? begin : p_.cable_never)) return false; c += e + behind(n, k) + (r < p_.cable_min ? p_.w_blocked : p_.w_cable * std::max(0., p_.cable_like - r)) + (p_.ignore_cable || alone ? 0. : p_.w_sag * hang(n, D, k + 1)); if (things && body(n.x, n.y, n.a) < p_.body_min) c += outside * p_.step; n.k = k + 1; return put(n, c, next); };
       for (const auto & c : now) { if (c.c > best + p_.beam) continue; Node n = pool_[c.n]; n.from = c.n; place(n, c.c); }
       size_t a = 0;
       for (int s = 0; s < steps; ++s) {
@@ -213,18 +303,25 @@ public:
         for (const auto & c : F) {
           if (c.c > low + p_.beam) continue;
           const Node n = pool_[c.n];
-          for (int g : {1, -1}) for (int t = -2; t <= 2; ++t) {
+          const double was = rail_cost(n.x, n.y, n.a, k);
+          for (int g : {1, -1}) for (int t = -2; t <= 3; ++t) {
             if (g != n.g && n.run < p_.min_leg) continue;
-            const double w = t * p_.turn / 2, m = n.a + w / 2; Node q{float(n.x + g * p_.step * std::cos(m)), float(n.y + g * p_.step * std::sin(m)), float(std::remainder(n.a + w, 2 * M_PI)), c.n, 0, int8_t(g), int8_t(g == n.g ? std::min(n.run + 1, 9) : 1)};
+            double w = t * p_.turn / 2;
+            if (t == 3) {      // onto the line and along it, not in the five coarse steers: those never lie quite along it
+              if (!rail.on || k < rail.from || k >= rail_to_) continue;
+              double e = n.a, b; if (off_rail(n.x, n.y, e, b) > .6 || std::abs(e) > .6) continue;
+              if (std::cos(n.a - rail.a) < 0) b = -b;       // beside it, seen in the way it looks
+              w = std::clamp(-e - g * std::clamp(.8 * b, -.35, .35), -p_.turn, p_.turn); }
+            const double m = n.a + w / 2; Node q{float(n.x + g * p_.step * std::cos(m)), float(n.y + g * p_.step * std::sin(m)), float(std::remainder(n.a + w, 2 * M_PI)), c.n, 0, int8_t(g), int8_t(g == n.g ? std::min(n.run + 1, 9) : 1)};
             const double plain = p_.step * (g > 0 ? 1. : p_.w_reverse) + (g != n.g ? p_.w_gear : 0.) + p_.w_steer * std::abs(w);      // it costs at least this
-            { const long i = index(q); if (i < 0 || (slot[i] >= 0 && next[slot[i]].c <= c.c + plain)) continue; }      // there is a cheaper one already
+            { const long i = index(q); if (i < 0 || (slot[i] >= 0 && next[slot[i]].c <= c.c + plain - (stand.size() >= 3 && k >= stand_from ? 1.5 * w_stand * p_.step * 2 : 0.) - was)) continue; }      // there is a cheaper one already
             const double r = std::min(body(q.x, q.y, q.a), body((n.x + q.x) / 2, (n.y + q.y) / 2, m));
             if (r < p_.body_min && r < body(n.x, n.y, n.a) + .02) {      // too near the edge: only away from it
               // the area is a must: from inside never out (5 cm: a robot at its very edge has to be able to leave it); from outside only not farther out
               if (!things || r < out_most || (r < -.05 && body(n.x, n.y, n.a) >= 0)) continue;
               const double b = std::min(body_things(q.x, q.y, q.a), body_things((n.x + q.x) / 2, (n.y + q.y) / 2, m)); if (b < .05 && b < body_things(n.x, n.y, n.a) + .02) continue;
             }
-            place(q, c.c + p_.step * ((g > 0 ? 1. : p_.w_reverse) + p_.w_body * std::max(0., p_.body_like - r) + (lanes_ ? p_.w_lane * lanes_->off(q.x, q.y, q.a) : 0.)) + (g != n.g ? p_.w_gear : 0.) + p_.w_steer * std::abs(w));
+            place(q, c.c - stand_cost(n.x, n.y, n.a, k) - was + p_.step * ((g > 0 ? 1. : p_.w_reverse) + p_.w_body * std::max(0., p_.body_like - r) + (lanes_ ? p_.w_lane * lanes_->off(q.x, q.y, q.a) : 0.)) + (g != n.g ? p_.w_gear : 0.) + p_.w_steer * std::abs(w));
           }
         }
       }
@@ -272,6 +369,6 @@ private:
     if (!std::isnan(d.out)) c += p_.w_side * std::pow(std::max(0., std::abs(std::remainder(std::atan2(-dy, -dx) - d.out, 2 * M_PI)) - p_.side_slack), 2) / 2;
     c += p_.w_dist * std::pow(std::max(0., std::hypot(u - (p_.front - p_.rear) / 2, v) - p_.dist_like), 2) / 2; return true;
   }
-  const Grid2 & f_; const Grid3 & s_; Param p_; const Lanes * lanes_; double x0_{}, y0_{}; int nx_{}, ny_{}; std::vector<Node> pool_; std::vector<float> line_[2], sag_[2]; size_t soft_ = 0, hard_ = 0, below_ = 0;
+  const Grid2 & f_; const Grid3 & s_; Param p_; const Lanes * lanes_; double x0_{}, y0_{}; int nx_{}, ny_{}; std::vector<Node> pool_; std::vector<float> way_; std::vector<float> line_[2], sag_[2]; size_t soft_ = 0, hard_ = 0, below_ = 0, rail_to_ = 0; double rail_far_ = 0;  // [m] the drone goes on where the line ends (no room for the robot): that far is no fault
 };
 }  // namespace cable

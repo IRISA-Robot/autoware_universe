@@ -70,6 +70,8 @@
     drone_min_check: false   # false (2026-12-30 user): no least distance drone-body (0.9 m) in a plan
     cable_never_check: false # false (2026-12-30 user): the cable may touch things in a plan (was: never nearer than 0.15 m); it still costs
     # the drone on its way to a target (take off, interruption, back) flies a way of its own: the robot follows where it really is
+    stand_at_targets: true   # (2026-12-31 user) pillars: true = the robot stands in one place per pillar (diam.txt in data_dir); false = it goes round with the drone
+    straight_beams: true     # (2026-12-31 user) walls and beams: the robot drives on one straight line beside the drone; false = old: nearer between the pillars, a swerve round each
     trail: true              # false: old, a way of the drone is guessed and the robot drives to where the inspection begins
     trail_distance: 2.5      # [m] middle of the robot to the drone, seen from above
     trail_speed: 1.0         # [m/s] at most, while it follows (slower when near)
