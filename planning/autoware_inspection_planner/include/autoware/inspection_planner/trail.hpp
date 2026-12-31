@@ -4,6 +4,7 @@
 #pragma once
 #include "cable_path.hpp"
 #include "projection_path.hpp"
+#include "side_route.hpp"
 
 #include <algorithm>
 #include <array>
@@ -173,12 +174,6 @@ inline std::vector<Step> stand_plan(
   return best;
 }
 
-/// The pillar of that target, and how far round it the drone is ahead of the robot at the beginning.
-struct Round
-{
-  double x, y;
-  double turn;  // [rad]
-};
 /// [rad] the most the cable is wound round it from when the inspection begins, the robot standing there already.
 inline double stand_winds(const Round & c, const std::vector<Step> & r, const std::vector<Drone> & flight, const size_t begin)
 {
@@ -287,6 +282,65 @@ inline std::vector<Step> stand_follow(
       }
       if (least <= 0.) return best;
     }
+  }
+  return least < 1. ? best : std::vector<Step>{};
+}
+
+/// The whole way of the drone to a target where the robot stands in one place, as guessed, and the inspection there. The robot passes the pillars
+/// on the side of the drone (side_route), as far as its place there allows. Empty: it does not get there.
+inline std::vector<Step> stand_travel(
+  const Grid2 & floor, const Grid2 & things, const Grid3 & space, Param p, const TrailParam & t, const std::vector<double> & start, const int gear,
+  const std::vector<double> & stand, const std::vector<Round> & pillars, const std::vector<Drone> & flight, const size_t begin, const double deadline,
+  double * wound = nullptr)
+{
+  if (flight.size() < 2 || begin < 2) return {};
+  p.dist_like = t.distance;
+  p.w_gear = t.w_gear;
+  p.w_behind = 0;
+  p.reach_check = false;
+  p.drone_min = p.cable_never = -1e9;
+  p.reach = std::max(9., std::hypot(flight[0].x - start[0], flight[0].y - start[1]) + 3.);
+  const auto side = side_route(floor, p.half + .1, {start[0], start[1]}, {stand[0], stand[1]}, pillars, flight, begin);
+  if (wound) *wound = side.winds;
+  if (side.way.empty()) return {};
+  double length = 0;
+  for (size_t i = 1; i < side.way.size(); ++i) length += std::hypot(side.way[i][0] - side.way[i - 1][0], side.way[i][1] - side.way[i - 1][1]);
+  const size_t after = 40 + size_t(std::max(0., 1.2 * length / p.step - double(begin)));  // a longer way than that of the drone: it gets there while the drone inspects already
+  const std::vector<Drone> D(flight.begin(), flight.begin() + std::min(flight.size(), begin + std::min<size_t>(after, 140)));
+  size_t from = begin;
+  for (double l = 0; from > 0 && l < 4.; --from) l += std::hypot(D[from].x - D[from - 1].x, D[from].y - D[from - 1].y, D[from].z - D[from - 1].z);
+  std::vector<Step> best;
+  double least = 1e9;
+  // near the drone all the way; only when it does not get there so, being far away counts less
+  for (const auto & [wide, near] : {std::pair{2.2, 1.}, {2.2, .4}, {3.2, .12}}) {
+    const auto f = corridor(floor, side, wide);
+    Planner q(f, space, p);
+    q.deadline = deadline;
+    q.start_gear = gear;
+    q.start_other = t.w_gear;
+    q.stand_after(stand, from, begin);
+    q.beam(200.);
+    q.travel = begin;
+    q.travel_dist = near;
+    q.w_pace = 6.;
+    q.pace.assign(begin, 3.);
+    for (size_t i = begin - 1; i-- > 0;) q.pace[i] = q.pace[i + 1] + std::hypot(D[i + 1].x - D[i].x, D[i + 1].y - D[i].y);
+    if (q.body(start[0], start[1], start[2]) < .06) {
+      q.things = &things;
+      q.outside = 40.;
+    }
+    std::vector<Step> r;
+    try {
+      r = q.search(D, start, {stand[0], stand[1], stand[2], 1.});
+    } catch (const std::runtime_error &) {
+      continue;
+    }
+    const double off = std::hypot(r.back().x - stand[0], r.back().y - stand[1]) + .5 * std::abs(std::remainder(r.back().yaw - stand[2], 2 * M_PI));
+    if (off < least - .05) {
+      least = off;
+      best = std::move(r);
+    }
+    if (least < 1.) break;
   }
   return least < 1. ? best : std::vector<Step>{};
 }

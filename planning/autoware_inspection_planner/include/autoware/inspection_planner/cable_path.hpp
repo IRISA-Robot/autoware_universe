@@ -60,6 +60,9 @@ struct Param
   bool los = false;                                        // false: not looked at
   double los_like = 1.2, los_most = 1.5;                   // [rad] free up to here; the body is in the way
   double w_los = 6., w_los_out = 12.;                      // per sample: [1/rad^2] beyond los_like, [1/rad] beyond los_most
+  // Rules, not costs (2026-12-31): the cable never goes round the body. [rad] no pose with the drone farther round than this, and not farther than
+  // los_late when the robot is a few samples late; 9: no such rule. drum_z2: the cable is looked at from this height of the roller too, < 0: not.
+  double los_hard = 9., los_late = 1.92; int los_free = 6; double drum_z2 = -1., w_goal = 1.;  // w_goal: how much the end counts
   double w_sharp = 0.;                                     // per step at full lock, with the square of the steering: a slight bend costs little, the tightest one a lot
   double lag_most = 4.5;                                  // [m] so far from the drone a path is still all right (faults)
   int min_leg = 2;                                         // steps before the gear may change again: the wheels do not start for less than 0.5 m
@@ -108,8 +111,13 @@ public:
     }
   }
   void beam(const double b) { p_.beam = b; }
+  /// Samples at the beginning in which the drone is only on its way: far from it, or something between, counts less there. Else the robot
+  /// stays in a dead end near the drone, which flies over what the robot has to go round.
+  size_t travel = 0; double travel_dist = .4, travel_blocked = .25;
   /// The place counts only from sample `from` on: before it the robot follows the drone as always. From `alone` on nothing else counts (it stands, the drone flies round).
   size_t stand_from = 0, stand_alone = 0;
+  /// [m] of way over the floor that may be left to the place at each sample before that: the drone flies over what the robot has to go round, near the drone it would be stuck behind it. Empty: not asked.
+  std::vector<double> pace; double w_pace = 3;
   void stand_after(const std::vector<double> & place, const size_t from, const size_t alone)
   {
     const Param own = p_; stand_at(place); p_ = own; stand_from = from; stand_alone = alone;
@@ -117,7 +125,8 @@ public:
   /// Of one sample there. A step within the same sample takes back that of where it came from: counted twice, standing far away was cheaper than going.
   double stand_cost(const double x, const double y, const double a, const size_t k) const
   {
-    if (stand.size() < 3 || k < stand_from) return 0.;
+    if (stand.size() < 3) return 0.;
+    if (k < stand_from) return k < pace.size() ? w_pace * std::clamp(to_stand(x, y, a) - pace[k], 0., 12.) : 0.;
     const double far = to_stand(x, y, a);
     return w_stand * (std::min(far, 1.) + .5 * std::max(0., far - 1.));
   }
@@ -217,8 +226,13 @@ public:
   }
   double line(double x, double y, const Drone & d) const   // room beside the cable, drum at (x, y)
   {
-    const double dx = d.x - x, dy = d.y - y, dz = d.z - p_.drum_z, L = std::sqrt(dx * dx + dy * dy + dz * dz); double m = 9;
-    for (double t = p_.cable_end; t < L - p_.cable_end; ) { const double u = t / L; const double r = s_.at(x + u * dx, y + u * dy, p_.drum_z + u * dz); m = std::min(m, r); t += std::max(.08, .8 * (r - p_.cable_like)); }
+    const double a = line_from(x, y, d, p_.drum_z);
+    return p_.drum_z2 > 0 && a > 0 ? std::min(a, line_from(x, y, d, p_.drum_z2)) : a;
+  }
+  double line_from(double x, double y, const Drone & d, const double top) const
+  {
+    const double dx = d.x - x, dy = d.y - y, dz = d.z - top, L = std::sqrt(dx * dx + dy * dy + dz * dz); double m = 9;
+    for (double t = p_.cable_end; t < L - p_.cable_end; ) { const double u = t / L; const double r = s_.at(x + u * dx, y + u * dy, top + u * dz); m = std::min(m, r); t += std::max(.08, .8 * (r - p_.cable_like)); }
     return m;
   }
   /// How much of the hanging cable can touch something, 0..1. With e more metres than the chord L a cable hangs about
@@ -295,6 +309,7 @@ public:
     wipe(); double begin = p_.cable_never, beside = p_.drone_min;      // where it stands already the cable or the drone may be nearer than that: then it may leave, for the first samples
     if (start.size() == 3) { const Node & n = pool_[now[0].n]; for (size_t i = 0; i < std::min<size_t>(D.size(), 6); ++i) if (!D[i].over) beside = std::min(beside, gap(n, D[i]) - .02); begin = std::max(.03, std::min(begin, std::min(look(n, D, 0, 0), D.size() > 1 ? look(n, D, 1, 1) : 9.) - .02)); line_[1].assign(line_[1].size(), -1.F); }
     if (p_.ignore_cable || p_.cable_never < -1e8) begin = -1e9;  // 2026-12-30: cable_never off
+    los_first_ = 0; if (start.size() == 3) for (size_t i = 0; i < std::min<size_t>(D.size(), 2); ++i) los_first_ = std::max(los_first_, std::abs(los_angle(p_, start[0], start[1], start[2], D[i])));
     // It took off from the robot and flies away over it: the robot may stand still below until it has passed, instead of driving out of its way.
     size_t below = 0;
     if (start.size() == 3) for (const Node & n = pool_[0]; below < D.size() && D[below].z > p_.over_z && gap(n, D[below]) < (p_.drone_min > 0 ? p_.drone_min : .9); ) ++below;  // the take off over the robot, also with drone_min off
@@ -316,10 +331,12 @@ public:
       float best = 1e9; for (const auto & c : now) best = std::min(best, c.c);
       const auto place = [&](Node n, double c) {       // cost of being there while the drone goes from k to k + 1
         double e = 0; const bool alone = stand_alone && k >= stand_alone; const double least = waits(n, k) ? -1. : k < 5 ? beside : p_.drone_min; if (!near(n, D[k], e, least) || !near(n, D[k + 1], e, least)) return false;
+        if (p_.los_hard < 8. && !clear_of_body(n, D, k)) return false;
         if (alone) e = 0;
+        if (k < travel) e *= travel_dist;
         e += stand_cost(n.x, n.y, n.a, k) + rail_cost(n.x, n.y, n.a, k) + sight(n, k);
         if (keep && k + 1 >= soft_) { const double o = inside(*keep, p_, n.x, n.y, n.a); if (o < 0) { if (k + 1 >= hard_) return false; e += w_outside * std::min(-o, 3.); } }
-        const double r = p_.ignore_cable || alone ? 9. : std::min(look(n, D, k, 0), look(n, D, k + 1, 1)); if (r < (k < 5 ? begin : p_.cable_never)) return false; c += e + behind(n, k) + (r < p_.cable_min ? p_.w_blocked : p_.w_cable * std::max(0., p_.cable_like - r)) + (p_.ignore_cable || alone ? 0. : p_.w_sag * hang(n, D, k + 1)); if (things && body(n.x, n.y, n.a) < p_.body_min) c += outside * p_.step; n.k = k + 1; return put(n, c, next); };
+        const double r = p_.ignore_cable || alone ? 9. : std::min(look(n, D, k, 0), look(n, D, k + 1, 1)); if (r < (k < 5 ? begin : p_.cable_never)) return false; c += e + behind(n, k) + (r < p_.cable_min ? p_.w_blocked * (k < travel ? travel_blocked : 1.) : p_.w_cable * std::max(0., p_.cable_like - r)) + (p_.ignore_cable || alone ? 0. : p_.w_sag * hang(n, D, k + 1)); if (things && body(n.x, n.y, n.a) < p_.body_min) c += outside * p_.step; n.k = k + 1; return put(n, c, next); };
       for (const auto & c : now) { if (c.c > best + p_.beam) continue; Node n = pool_[c.n]; n.from = c.n; place(n, c.c); }
       size_t a = 0;
       for (int s = 0; s < steps; ++s) {
@@ -353,7 +370,7 @@ public:
       wipe(); std::swap(now, next); if (now.empty()) throw std::runtime_error("no way on at sample " + std::to_string(k));
     }
     if (goal.size() >= 3) for (auto & c : now) {      // the body on the same place, looking either way: it can drive both ways; not with a 4th value
-      const Node & n = pool_[c.n]; const auto far = [&](const std::vector<double> & g) { return 20 * (std::pow(n.x - g[0], 2) + std::pow(n.y - g[1], 2)) + 60 * (1 - std::cos(n.a - g[2])); };
+      const Node & n = pool_[c.n]; const auto far = [&](const std::vector<double> & g) { return p_.w_goal * (20 * (std::pow(n.x - g[0], 2) + std::pow(n.y - g[1], 2)) + 60 * (1 - std::cos(n.a - g[2]))); };
       c.c += goal.size() > 3 ? far(goal) + 400 * (1 - std::cos(n.a - goal[2])) : std::min(far(goal), far(turned(goal))); }
     const auto e = std::min_element(now.begin(), now.end(), [](const Cell & a, const Cell & b) { return a.c < b.c; }); cost = e->c; nodes = pool_.size();
     std::vector<Step> r; for (int i = e->n; i >= 0; i = pool_[i].from) r.push_back({pool_[i].x, pool_[i].y, pool_[i].a, pool_[i].k, pool_[i].g});
@@ -364,12 +381,24 @@ public:
   double cost = 0; size_t nodes = 0;
 
 private:
+  double los_first_ = 0;      // where it stands at the beginning: it may leave from there
   struct Node { float x, y, a; int from, k; int8_t g; int8_t run = 9; };      // run: steps in this gear
   struct Cell { float c; int n; };
   long index(const Node & n) const
   {
     const int i = std::floor((n.x - x0_) / p_.cell), j = std::floor((n.y - y0_) / p_.cell), h = int(std::floor((n.a + M_PI) / (2 * M_PI) * p_.headings)) % p_.headings;
     return i < 0 || j < 0 || i >= nx_ || j >= ny_ ? -1 : ((long(j) * nx_ + i) * p_.headings + std::max(h, 0)) * 2 + (n.g > 0);
+  }
+  bool clear_of_body(const Node & n, const std::vector<Drone> & D, const size_t k) const
+  {
+    for (const size_t q : {k, k + 1}) {
+      bool over = false; const double u = std::abs(los_angle(p_, n.x, n.y, n.a, D[q], &over));
+      if (!over && u > (k < static_cast<size_t>(p_.los_free) ? std::max(p_.los_hard, los_first_ + .05) : p_.los_hard)) return false;
+    }
+    if (k >= static_cast<size_t>(p_.los_free)) for (const size_t q : {k + 3, k + 5}) if (q < D.size()) {
+      if (std::hypot(D[q].x - n.x + p_.drum_back * std::cos(n.a), D[q].y - n.y + p_.drum_back * std::sin(n.a)) < .5 || std::abs(los_angle(p_, n.x, n.y, n.a, D[q])) > p_.los_late) return false;
+    }
+    return true;
   }
   double look(const Node & n, const std::vector<Drone> & D, size_t k, int side)     // one ray per cell of the drum
   {

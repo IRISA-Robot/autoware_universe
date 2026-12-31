@@ -81,6 +81,10 @@
     los_gear_cost: 8.0       # (2026-12-31 user, only with los) a change between forward and back: cheap (without los 40)
     los_sharp_cost: 30.0     # ... per 0.4 m at the tightest turn, with the square of the steering: slight bends cheap, sharp ones dear (the steering of the robot does not like them)
     trail: true              # false: old, a way of the drone is guessed and the robot drives to where the inspection begins
+    beam_ahead: 400.0        # (2026-12-31 user) parts of the main path planned ahead: a wider search than for a plan the robot waits for; fewer changes of gear (dalam_balok12)
+    travel_plan: true        # (2026-12-31 user) true: an interruption to a pillar and the way back to the main path: the way of the drone is guessed (shortest safe way) and the robot plans all of it at once, with the line of sight; planned again when the drone flies another way. false: old, only the next metres
+    travel_off: 1.2          # [m] the drone this far beside the guessed way: planned again from where it is
+    travel_least: 4.0        # [m] a shorter way than this: as with false
     trail_distance: 2.5      # [m] middle of the robot to the drone, seen from above
     trail_speed: 1.0         # [m/s] at most, while it follows (slower when near)
     trail_every: 0.6         # [s] planned again
