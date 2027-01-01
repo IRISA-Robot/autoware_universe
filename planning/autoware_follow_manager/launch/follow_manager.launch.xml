@@ -7,8 +7,8 @@
 
   <!-- x forward, y left [m]. The follow manager uses x and y of drone_pad_link only. -->
   <group if="$(var publish_drone_tf)">
-    <node pkg="tf2_ros" exec="static_transform_publisher" name="drone_pad_tf" respawn="true" respawn_delay="0.2" args="--x -0.3 --y 0.0 --z 1.5 --frame-id base_link --child-frame-id drone_pad_link"/>
-    <node pkg="tf2_ros" exec="static_transform_publisher" name="drone_roller_tf" respawn="true" respawn_delay="0.2" args="--x 0.0 --y 0.05 --z 0.0 --frame-id drone_pad_link --child-frame-id drone_roller_link"/>
+    <node pkg="tf2_ros" exec="static_transform_publisher" name="drone_pad_tf" respawn="true" respawn_delay="0.2" args="--x -1.7 --y 0.0 --z 1.5 --frame-id base_link --child-frame-id drone_pad_link"/>
+    <node pkg="tf2_ros" exec="static_transform_publisher" name="drone_roller_tf" respawn="true" respawn_delay="0.2" args="--x 0.0 --y 0.0 --z 0.0 --frame-id drone_pad_link --child-frame-id drone_roller_link"/>
   </group>
 
   <node pkg="autoware_follow_manager" exec="follow_manager_node" name="follow_manager" output="both" respawn="true" respawn_delay="0.2">

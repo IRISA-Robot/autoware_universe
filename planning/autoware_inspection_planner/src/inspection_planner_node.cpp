@@ -57,6 +57,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <memory>
@@ -381,6 +382,7 @@ public:
       "~/input/drone_status", 1,
       [this](const DroneStatus::ConstSharedPtr m) {
         drone_state_ = m->connected ? m->state : 0;
+        on_ground_state();
         if (!m->connected) return;   // what it said last still counts
         // ERROR_DRONE in udp_link/include/messages.hpp
         const auto has = [&m](const uint16_t e) {
@@ -1651,7 +1653,7 @@ private:
       }
       pending_.get();  // finished, but the robot was on hold: not wanted any more
     }
-    if (!fresh_robot() || !fresh_drone()) {
+    if (!fresh_robot() || (!fresh_drone() && name != HOME)) {  // home: the drone is down, perhaps switched off
       failed_ = "position of robot or drone not known";
       RCLCPP_ERROR(get_logger(), "%s: %s", name.c_str(), failed_.c_str());
       return;
@@ -1696,6 +1698,7 @@ private:
   void begin_planning()
   {
     if (target_.empty() || plan_) return;
+    if (goes_home()) return load_home();
     if (trail_ && target_ != "pulang") {
       if (failed_.empty() && have_maps_ && fresh_robot() && fresh_drone() && !pending_.valid()) start_trailing(on_tour() ? part_skip_ : 0.0);
       return;
@@ -3159,9 +3162,12 @@ private:
       why = "not in autonomous mode";
     } else if (cable_stuck_) {
       why = CABLE_STUCK;
+    } else if (const auto w = ground_why(); !w.empty()) {
+      why = w;
     } else if (seen && !flew_) {
       why = "waiting for the take off";
     }
+    if (!why.empty()) moving_ = false;
     if (leg_ < legs.size()) {
       limit = legs[leg_].points.back().s;
       const double d = seen ? std::hypot(drone_->x - robot_->x, drone_->y - robot_->y) : 9.0;
@@ -3526,6 +3532,8 @@ private:
       why = !failed_.empty() ? failed_ : target_.empty() ? "" : have_maps_ ? "planning" : "no map with inspection_area lanelets yet";
     } else if (!fresh_robot()) {
       why = "position of the robot is old";
+    } else if (goes_home()) {
+      follow_home(why, speed, behind, beside_now);
     } else if (trailing_) {
       follow_trail(why, speed, behind, cable, beside_now);
     } else {
@@ -3618,6 +3626,9 @@ private:
       was_left_ = left_area;
       if (!auto_) {
         why = "not in autonomous mode";
+      } else if (const auto w = ground_why(); !w.empty()) {
+        why = w;
+        moving_ = false;
       } else if (!seen) {
         why = not_in_map_ ? "position of the drone is not in the map" : "position of the drone is old";
       } else if (cable_stuck_) {
@@ -3806,6 +3817,7 @@ private:
       }
       if (leg_ < legs.size()) publish_leg(legs[leg_], speed, limit);
     }
+    if (done_) finished_ = true;
     if (active_ && (!plan_ || leg_ >= plan_->legs.size())) publish_stand();
     if (active_ && speed < 1e-3 && fresh_robot()) {  // the stuck recovery must know it is on purpose
       factor_->add(
@@ -3898,7 +3910,7 @@ private:
   void set_active(const bool on)
   {
     active_ = on;
-    moving_ = held_ = done_ = false;
+    moving_ = held_ = done_ = finished_ = false;
     std_msgs::msg::Bool m;
     m.data = on;
     pub_active_->publish(m);
@@ -4052,6 +4064,136 @@ private:
   static constexpr char CABLE_STUCK[] = "cable of the drone is stuck";
   static constexpr char OUT_OF_AREA[] = "robot is out of the area of the target";
   bool inspects() const { return drone_state_ == 4 || drone_state_ == 5; }
+
+  /// 2027-01-01 the operator: the robot stands at the take off until 1 s after the drone is not idle any more, and
+  /// at a landing (here or on the robot) until 1 s after it is idle again. Silence changes nothing: it stays as it was.
+  void on_ground_state()
+  {
+    constexpr uint16_t READY = 2, LANDS_HERE = 8, LANDS_ON_GAMA = 9;
+    if (drone_state_ == 0) {
+      t_ground_ = now_s();
+      return;
+    }
+    const bool idle = drone_state_ <= READY;
+    if (drone_state_ == LANDS_HERE || drone_state_ == LANDS_ON_GAMA) landing_ = true;
+    if (idle != idle_before_) t_ground_ = now_s();
+    idle_before_ = idle;
+    if (now_s() - t_ground_ < GROUND_S) return;
+    grounded_ = idle;
+    if (idle) landing_ = false;
+  }
+  /// Why the robot has to stand because of the take off or the landing; empty: it may drive.
+  std::string ground_why() const
+  {
+    if (landing_) return "the drone is landing";
+    if (grounded_) return "waiting for the take off";
+    return finished_ && !inspects() ? "the inspection is over" : "";
+  }
+  static constexpr double GROUND_S = 1.0;
+  bool idle_before_{true}, grounded_{true}, landing_{false};
+  double t_ground_{-1e9};
+  bool finished_{false};  // all of the target is inspected: nothing to drive for any more
+
+  // ---- the way home with the drone on the robot: DATA_DIR/pulang_ke/*.txt ("x y yaw gear", one for each place where an
+  // inspection ends), to the door, facing out of the building. The file that passes where the robot stands, from there on.
+  static constexpr char HOME[] = "pulang_ke";
+  bool goes_home() const { return target_ == HOME; }
+
+  void load_home()
+  {
+    if (!failed_.empty() || !fresh_robot() || std::abs(robot_v_) > 0.02) return;
+    // Its state "landed on gama" does not tell where: on the floor at its take off place it would be dragged by the cable.
+    if (const double d = fresh_drone() ? std::hypot(drone_->x - robot_->x, drone_->y - robot_->y) : 0.0; d > 2.5) {
+      failed_ = "the drone did not land on the robot, it is " + std::to_string(static_cast<int>(std::lround(d))) + " m away";
+      RCLCPP_ERROR(get_logger(), "%s", failed_.c_str());
+      return;
+    }
+    std::vector<cable::Step> best;
+    std::string name = "none";
+    double least = 1e9;
+    std::error_code none;
+    for (const auto & f : std::filesystem::directory_iterator(dir_ + "/" + HOME, none)) {
+      if (f.path().extension() != ".txt") continue;
+      std::ifstream in(f.path());
+      std::vector<cable::Step> q;
+      double x, y, yaw;
+      for (int gear; in >> x >> y >> yaw >> gear;) {
+        cable::Step p;
+        p.x = x;
+        p.y = y;
+        p.yaw = yaw;
+        p.k = 0;
+        p.gear = gear;
+        q.push_back(p);
+      }
+      for (size_t i = 0; i + 1 < q.size(); ++i) {
+        const double d = std::hypot(q[i].x - robot_->x, q[i].y - robot_->y) + std::abs(std::remainder(q[i].yaw - robot_->yaw, 2.0 * M_PI));
+        if (d >= least) continue;
+        least = d;
+        best.assign(q.begin() + i, q.end());
+        name = f.path().stem();
+      }
+    }
+    if (least > HOME_OFF) {
+      failed_ = "no way home in " + dir_ + "/" + HOME + " from where the robot stands (the nearest: " + name + ")";
+      RCLCPP_ERROR(get_logger(), "%s", failed_.c_str());
+      return;
+    }
+    Plan p;
+    p.target = p.piece = target_;
+    p.new_flight = false;
+    p.kind = "file " + name;
+    const cable::Drone d = drone_ ? *drone_ : cable::Drone{robot_->x, robot_->y, 1.5, 0.3};
+    p.flight = {d, d};
+    p.s = {0.0, 0.0};
+    make_legs(best, p);
+    plan_ = std::move(p);
+    leg_ = 0;
+    robot_s_ = drone_s_ = 0.0;
+    moving_ = false;
+    part_kind_.clear();
+    part_kind_[0] = {plan_->kind, ""};
+    RCLCPP_INFO(get_logger(), "home along %s, %zu legs, the robot %.2f beside it", name.c_str(), plan_->legs.size(), least);
+    publish_paths(true);
+  }
+
+  void follow_home(std::string & why, double & speed, double & behind, double & beside)
+  {
+    const auto & legs = plan_->legs;
+    if (leg_ < legs.size()) {
+      beside = follow_robot();
+      const double left = legs[leg_].points.back().s - robot_s_;
+      if (std::abs(robot_v_) < 0.02 && left < 0.12) {
+        ++leg_;
+        robot_s_ = 0.0;
+        moving_ = false;
+      }
+    }
+    done_ = leg_ >= legs.size();
+    if (done_) return;
+    for (size_t l = leg_; l < legs.size(); ++l) behind += legs[l].points.back().s - (l == leg_ ? robot_s_ : 0.0);
+    double limit = legs[leg_].points.back().s;
+    if (!auto_) {
+      why = "not in autonomous mode";
+    } else if (landing_ || drone_state_ > 2) {
+      why = "the drone is not down yet";
+    } else if (beside > HOME_OFF) {
+      why = "robot is beside its path";
+    } else if (use_obstacles_) {
+      std::string what;
+      if (now_s() - t_cloud_ > cloud_timeout_) {
+        why = "no pointcloud";
+      } else if (const double way = free_way(legs[leg_], what); way < limit) {
+        limit = std::max(way, robot_s_);
+        if (limit - robot_s_ < (std::abs(robot_v_) < 0.02 ? 0.3 : 0.05)) why = what;
+      }
+    }
+    const double gap = limit - robot_s_;
+    moving_ = why.empty() && gap > 0.02;
+    if (moving_) speed = std::clamp(kp_ * gap, v_min_, v_max_);
+    publish_leg(legs[leg_], speed, limit);
+  }
+  static constexpr double HOME_OFF = 1.0;  // [m] + [rad] beside the file, more: it stands
   std::string tour_;                // the last tour, also while another target is inspected
   std::vector<std::string> parts_;
   size_t part_{0};
