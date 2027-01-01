@@ -167,6 +167,14 @@ public:
     check_cable_obstacles_ = declare_parameter<bool>("check_cable_obstacles", false);
     hover_only_for_obstacles_ = declare_parameter<bool>("hover_only_for_obstacles", true);
     auto_hover_ = declare_parameter<bool>("auto_hover", false);
+    // Where the roller is and how far the body goes behind base_link, for the plans.
+    cable::robot_roller = declare_parameter<double>("roller_back", 0.3);
+    cable::robot_rear = declare_parameter<double>("body_rear", 0.3);
+    if (!(cable::robot_roller >= 0.0 && cable::robot_roller <= 3.0 && cable::robot_rear >= 0.0 && cable::robot_rear <= 3.0)) {
+      throw std::invalid_argument("roller_back / body_rear out of 0..3 m");
+    }
+    robot_param_.drum_back = cable::robot_roller;
+    robot_param_.rear = cable::robot_rear;
     // The tightest the robot can turn, for the plans (cable::Param: `turn` rad per `step` m at full lock).
     const double radius = declare_parameter<double>("min_turn_radius", robot_param_.step / robot_param_.turn);
     if (!(radius >= 0.3 && radius <= 10.0)) throw std::invalid_argument("min_turn_radius out of 0.3..10 m");
@@ -2364,8 +2372,14 @@ private:
       c.min_leg = 3;
       c.los = true;
       c.los_hard = M_PI_2;
+      if (c.drum_back > 0.6) {  // roller far behind the tower at base_link: only a cable that touches the tower winds, it keeps 0.4 m from it
+        c.los_hard = M_PI - std::asin(0.4 / c.drum_back);
+        c.los_late = c.los_hard + 0.1;
+        c.los_like = 2.2;
+        c.los_most = 2.75;
+      }
       // After the take off the robot looks at the drone (it starts towards the east): it drives past it first, then the rule holds.
-      if (std::abs(cable::Planner::los_angle(c, robot.x, robot.y, robot.yaw, d[0])) > M_PI_2) {
+      if (std::abs(cable::Planner::los_angle(c, robot.x, robot.y, robot.yaw, d[0])) > c.los_hard) {
         c.los_free = 14;
         for (const int i : of) c.los_free += s[i] < lead;
       }

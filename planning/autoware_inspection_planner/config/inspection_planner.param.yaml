@@ -46,7 +46,9 @@
     obstacle_body: 0.25      # [m] room the body keeps; nearer on the way ahead: stop before it
     obstacle_cable: 0.25     # [m] the same for the cable, seen from above
     obstacle_stop: 0.8       # [m] stop this much before the place where it would get too near (0.4 -> 0.8 2026-12-28: stop farther away)
-    obstacle_body_rear: 1.76 # [m] base_link to the rear of the body with the rear extension (1.43 -> 1.22 2026-12-29, -> 1.76 2026-12-30), for the obstacle stop only (= self_crop min_x, AEB rear_overhang); plans keep 0.3
+    roller_back: 1.2         # [m] the roller behind base_link (2027-01-01 user: moved from 0.3 to 1.2; the paths in data_dir must be made for it)
+    body_rear: 1.2           # [m] end of the body behind base_link in the plans
+    obstacle_body_rear: 1.76 # [m] base_link to the rear of the body with the rear extension (1.43 -> 1.22 2026-12-29, -> 1.76 2026-12-30), for the obstacle stop only (= self_crop min_x, AEB rear_overhang); the plans use body_rear
     obstacle_ignore_rear: true  # true (2026-12-30): the obstacle stop looks ahead only (rear 0.3, no "obstacle at the robot"): tether / people behind the robot stopped it for ever
     cable_ignore: 0.8        # [m] (2026-12-30) points this near the cable seen from above are the tether, not obstacles; 0 = only 0.12 m from the straight line
     no_wait_start: true      # (2026-12-30) the robot drives at once to where the inspection begins, not waiting for the take off and the drone's way there

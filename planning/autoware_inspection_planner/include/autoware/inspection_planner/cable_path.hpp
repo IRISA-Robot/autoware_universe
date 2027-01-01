@@ -42,10 +42,13 @@ struct Lanes      // along which axes the lanelets run here, one bit per 15 degr
 struct Drone { double x, y, z, v; double out = NAN; bool over = false; };      // out: direction away from what it inspects [rad], the robot belongs on that side; over: the robot may be below it
 struct Step { float x, y, yaw; int k; int8_t gear; };      // k: sample of the flight for which it holds
 
+// Of this robot, set once by the node at its start: every Param made afterwards has them (2027-01-01, the roller moved to the rear).
+inline double robot_rear = .3, robot_roller = .3;          // [m] behind base_link: end of the body for the plans, roller
+
 struct Param
 {
-  double front = .9, rear = .3, half = .35;                // body [m]
-  double drum_back = .3, drum_z = 1.55;                    // where the cable leaves
+  double front = .9, rear = robot_rear, half = .35;                // body [m]
+  double drum_back = robot_roller, drum_z = 1.55;                    // where the cable leaves
   double body_min = .15, body_like = .5;                   // body to the edge of the area; the area itself keeps away from things and from low flights
   double cable_never = .15;                                // [m] nearer than this: not allowed at all, rather no plan
   double cable_min = .35, cable_like = .6, cable_end = .4;  // room beside the cable: below cable_min only if there is no other way; not asked for next to its two ends
