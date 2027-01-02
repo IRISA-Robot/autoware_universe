@@ -38,6 +38,7 @@
     cable_min: 0.10          # [m] room beside the straight line as measured now; less: both stand still
     # what the map does not know (lidar points and objects)
     use_obstacles: false     # false (2026-12-30): NO stop for obstacles at all (user: test first); true = stop before obstacles
+    stop_for_pedestrians: true  # (2027-01-02 user) the robot stops before a PEDESTRIAN of perception on its way (not for lidar points or other objects) and goes on when the way is free; the mission node (hover_for_pedestrian) makes the drone hover meanwhile
     check_under_flight: false  # "somebody under the way of the drone" (perception objects, not UNKNOWN); off for now
     check_cable_obstacles: false  # cable to things: false = never looked at (no stop "obstacle at the cable" nor "cable is at an obstacle"), 2026-12-28
     auto_hover: false        # false (2026-12-30): the planner never sends hover/resume; the drone hovers only when the robot leaves AUTONOMOUS
@@ -46,7 +47,7 @@
     obstacle_body: 0.25      # [m] room the body keeps; nearer on the way ahead: stop before it
     obstacle_cable: 0.25     # [m] the same for the cable, seen from above
     obstacle_stop: 0.8       # [m] stop this much before the place where it would get too near (0.4 -> 0.8 2026-12-28: stop farther away)
-    roller_back: 1.7         # [m] the roller behind base_link (2027-01-01 user; the paths of data_2.0 are good for 0.8 to 2.0)
+    roller_back: 1.08        # [m] the roller behind base_link (measured by the user 2027-01-01; the paths of data_2.0 are good for 0.7 to 1.7)
     body_rear: 2.0           # [m] end of the body behind base_link in the plans (2027-01-01 user; the paths in data_dir are made for it)
     obstacle_body_rear: 2.0  # [m] base_link to the rear of the body with the rear extension (1.43 -> 1.22 2026-12-29, -> 1.76 2026-12-30 -> 2.0 2027-01-01, measured), for the obstacle stop only (= self_crop min_x, AEB rear_overhang); the plans use body_rear
     obstacle_ignore_rear: true  # true (2026-12-30): the obstacle stop looks ahead only (rear 0.3, no "obstacle at the robot"): tether / people behind the robot stopped it for ever

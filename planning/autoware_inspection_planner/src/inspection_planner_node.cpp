@@ -167,6 +167,7 @@ public:
     check_under_flight_ = declare_parameter<bool>("check_under_flight", false);
     check_cable_obstacles_ = declare_parameter<bool>("check_cable_obstacles", false);
     hover_only_for_obstacles_ = declare_parameter<bool>("hover_only_for_obstacles", true);
+    stop_for_pedestrians_ = declare_parameter<bool>("stop_for_pedestrians", false);
     auto_hover_ = declare_parameter<bool>("auto_hover", false);
     // Where the roller is and how far the body goes behind base_link, for the plans.
     cable::robot_roller = declare_parameter<double>("roller_back", 0.3);
@@ -280,7 +281,10 @@ public:
       [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr m) { on_cloud(*m); });
     sub_objects_ = create_subscription<autoware_perception_msgs::msg::PredictedObjects>(
       "~/input/objects", 1,
-      [this](const autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr m) { objects_ = m; });
+      [this](const autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr m) {
+        objects_ = m;
+        if (stop_for_pedestrians_) find_people();
+      });
     dir_ = declare_parameter<std::string>("data_dir", "");
     declare_parameter<std::string>("save_maps_to", "");
     if (use_target_areas_) {
@@ -1619,6 +1623,78 @@ private:
       }
     }
     return 1e9;
+  }
+
+  /// What perception says is a pedestrian, and nothing else (2027-01-02): no lidar points, no other objects.
+  void find_people()
+  {
+    using autoware_perception_msgs::msg::ObjectClassification;
+    people_.clear();
+    if (objects_->header.frame_id == "map" && robot_) {
+      const auto drone = drone_ ? std::optional<tf2::Vector3>(tf2::Vector3(drone_->x, drone_->y, drone_->z)) : std::nullopt;
+      for (const auto & o : objects_->objects) {
+        const auto best = std::max_element(
+          o.classification.begin(), o.classification.end(),
+          [](const auto & l, const auto & r) { return l.probability < r.probability; });
+        if (best == o.classification.end() || best->label != ObjectClassification::PEDESTRIAN) continue;
+        object_points(o, drone, [this](const double x, const double y) { people_.add(x, y, 3); });
+      }
+    }
+    people_.finish(known_);
+    t_people_ = now_s();
+  }
+
+  /// How far the robot may go on its leg before its body comes too near to a pedestrian [m]. Only the side it drives
+  /// to counts: forward the front of the body, backward all of it to the end of the tail.
+  double way_to_person(const Leg & leg, Pose & at) const
+  {
+    if (people_.points().empty() || now_s() - t_people_ > 1.0) return 1e9;
+    cable::Param c;
+    c.rear = leg.gear < 0 ? obstacle_body_rear_ : 0.3;
+    if (leg.gear < 0) c.front = 0.0;
+    const double here = people_.body(robot_->x, robot_->y, robot_->yaw, c);
+    at = *robot_;
+    if (here < 0.02) return robot_s_;
+    for (const auto & q : leg.points) {
+      if (q.s < robot_s_ - 0.05) continue;
+      if (q.s > robot_s_ + obstacle_look_) break;
+      // next to somebody it may still leave: only what gets nearer than now counts
+      if (people_.body(q.x, q.y, q.yaw, c) < std::min(obstacle_body_, here - 0.02)) {
+        at = {q.x, q.y, q.yaw};
+        return std::max(q.s - obstacle_stop_, robot_s_);
+      }
+    }
+    return 1e9;
+  }
+
+  /// The robot stops before a pedestrian and goes on by itself when the way is free. The mission node makes the drone hover meanwhile, and the
+  /// plan stays as it is: no way around, no new plan.
+  void stop_for_person(const Leg & leg, double & limit, std::string & why)
+  {
+    if (!stop_for_pedestrians_ || !why.empty()) return;
+    Pose at{0.0, 0.0, 0.0};
+    double way = way_to_person(leg, at);
+    if (way < 1e8) {
+      person_s_ = way;
+      person_leg_ = leg_;
+      t_person_ = now_s();
+    } else if (person_leg_ == leg_ && now_s() - t_person_ < 1.0) {
+      way = std::max(person_s_, robot_s_);  // not seen for a moment
+    }
+    bool stop = false;
+    if (way < limit) {
+      limit = std::max(way, robot_s_);
+      stop = limit - robot_s_ < (std::abs(robot_v_) < 0.02 ? 0.3 : 0.05);  // standing, it does not start for less
+    }
+    if (stop) {
+      why = "pedestrian on the way";
+      t_person_stop_ = now_s();
+    }
+    if (stop != person_stop_) {
+      if (stop) RCLCPP_WARN(get_logger(), "a pedestrian is on the way near %.1f %.1f: the robot waits", at.x, at.y);
+      else RCLCPP_INFO(get_logger(), "no pedestrian on the way any more: the robot goes on");
+    }
+    person_stop_ = stop;
   }
 
   // ---------------------------------------------------------------- commands
@@ -3173,6 +3249,8 @@ private:
       const double d = seen ? std::hypot(drone_->x - robot_->x, drone_->y - robot_->y) : 9.0;
       if (d < trail_param_.distance - 0.7 && cable > 0.2 && round_ < 0 && !join_.valid()) limit = robot_s_;  // near enough already
       if (waits_for_table(t)) limit = robot_s_;
+      stop_for_person(legs[leg_], limit, why);
+      if (!why.empty()) moving_ = false;
       const double gap = limit - robot_s_;
       if (why.empty()) {
         moving_ = moving_ ? gap > 0.02 : gap > 0.25 || (gap > 0.02 && leg_ + 1 < legs.size());
@@ -3553,7 +3631,8 @@ private:
           return;
         }
         const bool lost = off > again_off_ || (away > std::max(again_far_, planned_away() + 1.0) && std::abs(robot_v_) < 0.1 && !stands_.count(plan_->piece) && !leaves_stand());
-        if (!lost) t_far_ = now_s();
+        // far from the drone because somebody stands in the way: it catches up on its own path afterwards
+        if (!lost || now_s() - t_person_stop_ < 3.0) t_far_ = now_s();
         if (off < 0.8 && now_s() - t_joined_ > 10.0) joined_from_.reset();  // it was the right one
         if (now_s() - t_far_ > again_s_) {
           RCLCPP_WARN(
@@ -3688,6 +3767,7 @@ private:
           }
         }
       }
+      if (leg_ < legs.size()) stop_for_person(legs[leg_], limit, why);
       // Told to drive, but it does not move (a turn sharper than it can steer, wheels stuck): plan again.
       if (!why.empty() || leg_ >= legs.size() || !moving_ || std::abs(robot_v_) > 0.05) {
         t_progress_ = now_s();
@@ -3985,6 +4065,10 @@ private:
   bool hover_only_for_obstacles_{true};
   bool auto_hover_ = false;  // the planner holds the drone only for an obstacle ahead
   bool obstacle_hold_{false};
+  bool stop_for_pedestrians_{false}, person_stop_{false};
+  cable::Obstacles people_;   // pedestrians only
+  double t_people_{-1e9}, t_person_{-1e9}, t_person_stop_{-1e9}, person_s_{0.0};
+  size_t person_leg_{0};
   cable::Param robot_param_{};  // for the plans; min_turn_radius sets its turn
   struct AstarDetour
   {
@@ -4188,6 +4272,7 @@ private:
         if (limit - robot_s_ < (std::abs(robot_v_) < 0.02 ? 0.3 : 0.05)) why = what;
       }
     }
+    stop_for_person(legs[leg_], limit, why);
     const double gap = limit - robot_s_;
     moving_ = why.empty() && gap > 0.02;
     if (moving_) speed = std::clamp(kp_ * gap, v_min_, v_max_);
