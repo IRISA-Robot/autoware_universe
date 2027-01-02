@@ -38,7 +38,11 @@
     cable_min: 0.10          # [m] room beside the straight line as measured now; less: both stand still
     # what the map does not know (lidar points and objects)
     use_obstacles: false     # false (2026-12-30): NO stop for obstacles at all (user: test first); true = stop before obstacles
-    stop_for_pedestrians: true  # (2027-01-02 user) the robot stops before a PEDESTRIAN of perception on its way (not for lidar points or other objects) and goes on when the way is free; the mission node (hover_for_pedestrian) makes the drone hover meanwhile
+    # SWITCHES for pedestrians (2027-01-02 user). Here: for good (needs a restart). At once, while it runs:
+    #   ros2 param set /inspection_planner stop_for_pedestrians false
+    #   ros2 param set /inspection_planner hover_for_pedestrian false
+    stop_for_pedestrians: true   # the robot stops before a PEDESTRIAN of perception on its way (not for lidar points or other objects) and goes on when the way is free
+    hover_for_pedestrian: true   # the drone hovers while the robot stands for that reason (sent by the mission node); false: it flies on
     check_under_flight: false  # "somebody under the way of the drone" (perception objects, not UNKNOWN); off for now
     check_cable_obstacles: false  # cable to things: false = never looked at (no stop "obstacle at the cable" nor "cable is at an obstacle"), 2026-12-28
     auto_hover: false        # false (2026-12-30): the planner never sends hover/resume; the drone hovers only when the robot leaves AUTONOMOUS

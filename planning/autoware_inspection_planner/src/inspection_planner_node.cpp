@@ -168,6 +168,7 @@ public:
     check_cable_obstacles_ = declare_parameter<bool>("check_cable_obstacles", false);
     hover_only_for_obstacles_ = declare_parameter<bool>("hover_only_for_obstacles", true);
     stop_for_pedestrians_ = declare_parameter<bool>("stop_for_pedestrians", false);
+    hover_for_pedestrian_ = declare_parameter<bool>("hover_for_pedestrian", true);
     auto_hover_ = declare_parameter<bool>("auto_hover", false);
     // Where the roller is and how far the body goes behind base_link, for the plans.
     cable::robot_roller = declare_parameter<double>("roller_back", 0.3);
@@ -3574,8 +3575,27 @@ private:
     return was_inside_ && here < -area_out_ && room(next.x, next.y, next.yaw) <= here + 0.02;
   }
 
+  /// The switches for pedestrians work while it runs (ros2 param set).
+  void read_switches()
+  {
+    const bool stop = get_parameter("stop_for_pedestrians").as_bool();
+    const bool hover = get_parameter("hover_for_pedestrian").as_bool();
+    if (stop != stop_for_pedestrians_ || hover != hover_for_pedestrian_) {
+      RCLCPP_WARN(get_logger(), "pedestrians: stop %s, hover %s", stop ? "ON" : "OFF", hover ? "ON" : "OFF");
+    }
+    if (!stop) {
+      people_.clear();
+      people_.finish(known_);
+      person_stop_ = false;
+      t_person_ = -1e9;
+    }
+    stop_for_pedestrians_ = stop;
+    hover_for_pedestrian_ = hover;
+  }
+
   void on_timer()
   {
+    read_switches();
     if (again_) {
       remember_tour();
       again_ = false;
@@ -3919,7 +3939,7 @@ private:
       "\"leg\": %zu, \"legs\": %zu, \"behind\": %.2f, \"cable\": %.2f, \"speed\": %.2f, \"drone_held\": %s, "
       "\"part\": \"%s\", \"part_n\": %zu, \"parts\": %zu, \"begin\": %.2f, "
       "\"plan\": \"%s\", \"plan_why\": \"%s\", \"plan_s\": %.1f, \"drone_off\": %.2f, \"robot_off\": %.2f, "
-      "\"drone_state\": %u, \"auto\": %s, \"always_loose\": %s, \"obstacles\": %s, \"auto_hover\": %s, \"wound\": %.0f}",
+      "\"drone_state\": %u, \"auto\": %s, \"always_loose\": %s, \"obstacles\": %s, \"auto_hover\": %s, \"hover_for_pedestrian\": %s, \"wound\": %.0f}",
       target_.empty() ? "IDLE" : !failed_.empty() ? "FAILED" : !plan_ ? "PLANNING" : done_ ? "DONE" : "FOLLOW",
       target_.c_str(), why.c_str(), plan_ ? plan_->offset + drone_s_ : 0.0,
       plan_ ? plan_->offset + part_end() : 0.0, leg_,
@@ -3928,7 +3948,7 @@ private:
       plan_ && !trailing_ ? plan_->offset + plan_->begin : -1.0,
       plan_ ? kind.first.c_str() : "", kind_why.substr(0, 300).c_str(), plan_s_, off_now, beside_now,
       static_cast<unsigned>(drone_state_), auto_ ? "true" : "false", always_loose_ ? "true" : "false",
-      use_obstacles_ ? "true" : "false", auto_hover_ ? "true" : "false",
+      use_obstacles_ ? "true" : "false", auto_hover_ ? "true" : "false", hover_for_pedestrian_ ? "true" : "false",
       fresh_robot() && fresh_drone() ? cable_wrapped() * 180.0 / M_PI : 0.0);
     std_msgs::msg::String m;
     m.data = text;
@@ -4065,7 +4085,7 @@ private:
   bool hover_only_for_obstacles_{true};
   bool auto_hover_ = false;  // the planner holds the drone only for an obstacle ahead
   bool obstacle_hold_{false};
-  bool stop_for_pedestrians_{false}, person_stop_{false};
+  bool stop_for_pedestrians_{false}, hover_for_pedestrian_{true}, person_stop_{false};
   cable::Obstacles people_;   // pedestrians only
   double t_people_{-1e9}, t_person_{-1e9}, t_person_stop_{-1e9}, person_s_{0.0};
   size_t person_leg_{0};
